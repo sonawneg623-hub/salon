@@ -19,6 +19,7 @@ const ico = {
   home: svg('<path d="M3 11l9-8 9 8"/><path d="M5 10v10h14V10"/>'),
   history: svg('<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/>'),
   tag: svg('<path d="M20 13l-7 7-9-9V4h7z"/><circle cx="8" cy="8" r="1.4"/>'),
+  wallet: svg('<path d="M3 7a2 2 0 0 1 2-2h13v4"/><path d="M3 7v11a2 2 0 0 0 2 2h14V9H5a2 2 0 0 1-2-2z"/><circle cx="16" cy="14.5" r="1.2"/>'),
   bell: svg('<path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 20a2 2 0 0 0 4 0"/>'),
 };
 let me = null, timer = null, reload = async () => {}, people = [], bk = null, rsch = null, svcs = [], byId = {};
@@ -75,14 +76,14 @@ function route() {
   if (me.role === "customer" && !nTimer) startNotif();
   const V = {
     admin: { "/admin": adminView },
-    barber: { "/barber": () => barberView("today"), "/barber/customers": () => barberView("cust"), "/barber/services": servicesView, "/barber/history": historyView },
+    barber: { "/barber": () => barberView("today"), "/barber/customers": () => barberView("cust"), "/barber/services": servicesView, "/barber/udhari": udhariView, "/barber/history": historyView },
     customer: { "/customer": customerView, "/customer/history": custHistoryView },
   }[me.role];
   (V[p] || (() => go(HOME[me.role], true)))();
 }
 window.addEventListener("popstate", route);
 const nav = items => `<nav class="nav">${items.map(([h, i, l]) => `<a data-link href="${h}" class="${(location.pathname.replace(/\/+$/, "") || "/") === h ? "on" : ""}">${i}<span>${l}</span></a>`).join("")}</nav>`;
-const BNAV = [["/barber", ico.today, "आज"], ["/barber/customers", ico.users, "ग्राहक"], ["/barber/services", ico.tag, "सेवा"], ["/barber/history", ico.history, "इतिहास"]];
+const BNAV = [["/barber", ico.today, "आज"], ["/barber/customers", ico.users, "ग्राहक"], ["/barber/services", ico.tag, "सेवा"], ["/barber/udhari", ico.wallet, "उधार"], ["/barber/history", ico.history, "इतिहास"]];
 const CNAV = [["/customer", ico.home, "होम"], ["/customer/history", ico.history, "इतिहास"]];
 
 function layout(hero, body, navHtml = "") {
@@ -173,7 +174,7 @@ function ccard(p, base) {
   const own = p.own;
   return `<article class="card"><div class="top"><div class="id"><span class="av">${ini(p.name)}</span><div><h3>${esc(p.name)}</h3><p class="sub">@${esc(p.username)}</p>${p.mobile ? `<p class="sub">मोबाईल: ${esc(p.mobile)}</p>` : ""}</div></div><div class="chips">${own ? stChip(p) : ""}${p.balance > 0 ? `<span class="chip warn">उधार ${rs(p.balance)}</span>` : ""}</div></div>${codeBox(p)}
   <div class="meta"><span>${p.visits} भेटी पूर्ण</span></div>
-  <div class="acts"><button class="ghost mini" data-act="custHist" data-id="${p.id}">इतिहास</button>${p.balance > 0 ? `<button class="go mini" data-act="pay" data-id="${p.id}" data-bal="${p.balance}" data-name="${esc(p.name)}">रक्कम जमा</button>` : ""}${own ? manageBtns(p, base) : ""}</div></article>`;
+  <div class="acts"><button class="ghost mini" data-act="custHist" data-id="${p.id}">इतिहास</button><button class="ghost mini" data-act="udhariAdd" data-id="${p.id}" data-name="${esc(p.name)}">उधार जोडा</button>${p.balance > 0 ? `<button class="go mini" data-act="pay" data-id="${p.id}" data-bal="${p.balance}" data-name="${esc(p.name)}">रक्कम जमा</button>` : ""}${own ? manageBtns(p, base) : ""}</div></article>`;
 }
 
 /* ---------- admin ---------- */
@@ -195,28 +196,50 @@ function paintAvail() {
   el.className = "avail" + (on ? " on" : "");
   el.innerHTML = `<div><b>${on ? "तुम्ही उपलब्ध आहात" : "तुम्ही अनुपलब्ध आहात"}</b><p class="sub">${on ? "ग्राहक तुमच्याकडे बुकिंग करू शकतात" : "ग्राहकांना बुकिंग करता येणार नाही"}</p></div><button class="sw" role="switch" aria-checked="${on}" aria-label="उपलब्धता" data-act="avail"></button>`;
 }
-const metaRow = a => `<div class="meta"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span></div>`;
+const metaRow = a => `<div class="meta"><span>${rs(a.total)}</span><span>अंदाजे ${mins(a.duration)}</span></div>`;
+let running = false;
+const fmtClock = x => { x = Math.max(0, Math.floor(x)); const h = Math.floor(x / 3600), m = Math.floor(x % 3600 / 60), p = n => String(n).padStart(2, "0"); return (h ? h + ":" : "") + p(m) + ":" + p(x % 60); };
+setInterval(() => $$(".tmr").forEach(e => { e.textContent = fmtClock(+e.dataset.s + (Date.now() - +e.dataset.t) / 1000); }), 1000);
+const head = a => `<div class="top"><div class="id"><span class="av">${ini(a.customer)}</span><div><h3>${esc(a.customer)}</h3><p class="sub">${esc(a.mobile || "")}</p></div></div>`;
 function apptCard(a) {
   byId[a.id] = a;
-  return `<article class="card"><div class="top"><div class="id"><span class="av">${ini(a.customer)}</span><div><h3>${esc(a.customer)}</h3><p class="sub">${esc(a.mobile || "")}</p></div></div><span class="chip">${a.kind === "queue" ? "रांगेत क्र. " + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div>
-  <p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}
-  <div class="row three"><button class="go" data-act="done" data-id="${a.id}">${ico.check} पूर्ण झाले</button><button class="ghost" data-act="resch" data-id="${a.id}">वेळ बदला</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div></article>`;
+  return `<article class="card">${head(a)}<span class="chip">${a.kind === "queue" ? "रांगेत क्र. " + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}
+  <div class="row three"><button class="go" data-act="start" data-id="${a.id}" ${running ? "disabled" : ""}>स्वीकारा व सुरू करा</button><button class="ghost" data-act="resch" data-id="${a.id}">वेळ बदला</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div>${running ? `<p class="hint" style="margin:8px 2px 0">आधी सुरू असलेली सेवा पूर्ण करा.</p>` : ""}</article>`;
+}
+function runCard(a) {
+  a._t = Date.now(); byId[a.id] = a;
+  return `<article class="card running">${head(a)}<span class="chip ok live">सुरू आहे</span></div><p class="lines">${esc(a.items.join(", "))}</p>
+  <div class="timer"><b class="tmr" data-s="${a.elapsed}" data-t="${a._t}">${fmtClock(a.elapsed)}</b><span>लागलेला वेळ (अंदाजे ${mins(a.duration)})</span></div>${metaRow(a)}
+  <div class="row"><button class="go" data-act="done" data-id="${a.id}">${ico.check} पूर्ण झाले</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div></article>`;
 }
 async function loadToday() {
   const d = await api("/barber/appointments"), s = d.summary;
+  running = d.running.length > 0;
   stats([[s.done, "आज पूर्ण"], [s.collected, "आज जमा", "₹"], [s.outstanding, "एकूण उधार", "₹"]]);
-  put($("#today"), `<h2 class="sec">रांग <span class="count">${d.queue.length}</span></h2>${d.queue.map(apptCard).join("") || EMPTY("रांगेत कोणीही नाही.")}<h2 class="sec">आरक्षित वेळा <span class="count">${d.slots.length}</span></h2>${d.slots.map(apptCard).join("") || EMPTY("आरक्षित वेळा नाहीत.")}`);
+  put($("#today"), (running ? `<h2 class="sec">सध्या सुरू</h2>${d.running.map(runCard).join("")}` : "") + `<h2 class="sec">रांग <span class="count">${d.queue.length}</span></h2>${d.queue.map(apptCard).join("") || EMPTY("रांगेत कोणीही नाही.")}<h2 class="sec">आरक्षित वेळा <span class="count">${d.slots.length}</span></h2>${d.slots.map(apptCard).join("") || EMPTY("आरक्षित वेळा नाहीत.")}`);
 }
 
 /* ---------- barber: bill, cancel, reschedule, customer history, payments ---------- */
+let pmode = "full";
 function billDialog(a) {
-  method = "cash";
+  method = "cash"; pmode = "full";
   const d = modal(`<h3>बिल — ${esc(a.customer)}</h3><div class="bill">${a.lines.map(i => `<div class="ln"><span>${esc(i.name)}</span><b>${rs(i.price)}</b></div>`).join("")}<div class="ln tot"><span>एकूण</span><b>${rs(a.total)}</b></div></div>
-  <label>भरलेली रक्कम (₹)<input id="paid" type="number" inputmode="numeric" min="0" max="${a.total}" value="${a.total}"></label><div class="seg" id="mseg">${mseg()}</div><p id="due" class="duehint"></p><p class="err"></p>
+  <div class="took">लागलेला वेळ: <b>${fmtClock(a.elapsed + (Date.now() - a._t) / 1000)}</b> <small>(अंदाजे ${mins(a.duration)})</small></div>
+  <div class="seg" id="pseg"></div>
+  <div id="amtbox"><label>भरलेली रक्कम (₹)<input id="paid" type="number" inputmode="numeric" min="0" max="${a.total}" value="${a.total}"></label></div>
+  <div class="seg" id="mseg">${mseg()}</div><p id="due" class="duehint"></p><p class="err"></p>
   <div class="row"><button class="ghost" data-act="close">मागे</button><button class="go" id="bgo">${ico.check} पूर्ण करा</button></div>`);
-  const inp = $("#paid", d), upd = () => { const due = a.total - Math.max(0, Math.min(a.total, +inp.value || 0)); const e = $("#due", d); e.textContent = due ? `बाकी ${rs(due)} उधार म्हणून नोंदवले जाईल` : "पूर्ण रक्कम मिळाली"; e.className = "duehint " + (due ? "warn" : "ok"); };
-  inp.oninput = upd; upd();
-  $("#bgo", d).onclick = async () => { try { await api(`/appointments/${a.id}/complete`, "POST", { paid: +inp.value || 0, method }); d.close(); toast("पूर्ण म्हणून नोंदवले, ग्राहकाला बिल कळवले"); refresh(); } catch (x) { $(".err", d).textContent = x.message; } };
+  const inp = $("#paid", d); d._a = a;
+  d._upd = () => {
+    $("#pseg", d).innerHTML = [["full", "पूर्ण भरले"], ["part", "अंशतः"], ["udhari", "पूर्ण उधार"]].map(([k, l]) => `<button type="button" class="${pmode === k ? "on" : ""}" data-act="pmode" data-m="${k}">${l}</button>`).join("");
+    $("#amtbox", d).hidden = pmode !== "part"; $("#mseg", d).hidden = pmode === "udhari";
+    d._paid = pmode === "full" ? a.total : pmode === "udhari" ? 0 : Math.max(0, Math.min(a.total, +inp.value || 0));
+    const due = a.total - d._paid, e = $("#due", d);
+    e.textContent = due ? `बाकी ${rs(due)} उधार म्हणून ${a.customer} यांच्या खात्यात नोंदवले जाईल` : "पूर्ण रक्कम मिळाली";
+    e.className = "duehint " + (due ? "warn" : "ok");
+  };
+  inp.oninput = d._upd; d._upd();
+  $("#bgo", d).onclick = async () => { try { await api(`/appointments/${a.id}/complete`, "POST", { paid: d._paid, method }); d.close(); toast("पूर्ण झाले, वेळ व बिल नोंदवले"); refresh(); } catch (x) { $(".err", d).textContent = x.message; } };
 }
 function cancelDialog(a) {
   const chips = ["न्हावी उपलब्ध नाहीत", "काही अडचण आली", "वेळ जुळत नाही", "दुकान बंद आहे"];
@@ -235,13 +258,13 @@ function paintResch() {
   <label>कारण (ऐच्छिक)<input id="rwhy" maxlength="200" value="${esc(keep)}"></label><p class="err"></p><div class="row"><button class="ghost" data-act="close">मागे</button><button class="primary" data-act="rgo" ${rsch.time ? "" : "disabled"}>वेळ बदला</button></div>`;
   d.scrollTop = st;
 }
-const hline = a => `<div class="hl"><div><b>${esc(a.items.join(", ") || "—")}</b><small>${esc(a.when)}${a.reason ? " — कारण: " + esc(a.reason) : ""}</small></div><div class="r"><b>${rs(a.total)}</b>${statusChip(a)}</div></div>`;
+const hline = a => `<div class="hl"><div><b>${esc(a.items.join(", ") || "—")}</b><small>${esc(a.when)}${a.reason ? " — कारण: " + esc(a.reason) : ""}${a.taken ? " — लागला " + mins(a.taken) : ""}</small></div><div class="r"><b>${rs(a.total)}</b>${statusChip(a)}</div></div>`;
 async function custHist(id) {
   const h = await api(`/barber/customers/${id}/history`);
   modal(`<h3>${esc(h.name)}</h3><div class="sum"><div><small>उधार बाकी</small><b class="${h.balance > 0 ? "red" : ""}">${rs(h.balance)}</b></div><div><small>एकूण भेटी</small><b>${h.rows.filter(r => r.status === "completed").length}</b></div></div>
   ${h.balance > 0 ? `<button class="go wide" data-act="pay" data-id="${id}" data-bal="${h.balance}" data-name="${esc(h.name)}">रक्कम जमा करा</button>` : ""}
   <h2 class="sec2">भेटी</h2>${h.rows.map(hline).join("") || EMPTY("अजून भेटी नाहीत.")}
-  <h2 class="sec2">मिळालेली रक्कम</h2>${h.payments.map(p => `<div class="ln"><span>${esc(p.when)}, ${p.method === "upi" ? "UPI" : "रोख"}${p.settlement ? " (उधार वसुली)" : ""}</span><b>${rs(p.amount)}</b></div>`).join("") || EMPTY("अजून काही नाही.")}
+  <h2 class="sec2">जमा / उधार नोंदी</h2>${h.payments.map(p => p.kind === "debit" ? `<div class="ln"><span>${esc(p.when)}, उधार नोंद${p.note ? " — " + esc(p.note) : ""}</span><b class="red">+${rs(p.amount)}</b></div>` : `<div class="ln"><span>${esc(p.when)}, ${p.method === "upi" ? "UPI" : "रोख"}${p.settlement ? " (उधार वसुली)" : ""}</span><b>${rs(p.amount)}</b></div>`).join("") || EMPTY("अजून काही नाही.")}
   <div class="row"><button class="ghost" data-act="close">बंद करा</button></div>`);
 }
 function payDialog(id, bal, name) {
@@ -264,6 +287,22 @@ async function loadServices() {
   <div class="acts"><button class="ghost mini" data-act="svEdit" data-id="${s.id}">किंमत / वेळ बदला</button><button class="ghost mini danger" data-act="svDel" data-id="${s.id}">हटवा</button></div></article>`).join("") || EMPTY("अजून सेवा नाहीत."));
 }
 
+/* ---------- barber: udhari ledger (customer-wise) ---------- */
+let ufilter = "owe";
+function udhariView() {
+  layout(`<h2 class="hi">उधार खाते</h2><p class="lead">कोणाकडे किती रक्कम बाकी आहे ते ग्राहकानुसार येथे दिसते.</p><div id="stats" class="stats two"></div>`,
+    `<div class="tabs" id="uf"></div><div id="ud" style="margin-top:6px">${SKEL}</div>`, nav(BNAV));
+  poll(loadUdhari);
+}
+async function loadUdhari() {
+  const d = await api("/barber/udhari");
+  stats([[d.total, "एकूण उधार बाकी", "₹"], [d.count, "उधार असलेले ग्राहक"]]);
+  $("#uf").innerHTML = [["owe", "उधार असलेले"], ["all", "सर्व ग्राहक"]].map(([k, l]) => `<button class="${ufilter === k ? "on" : ""}" data-act="ufilter" data-f="${k}">${l}</button>`).join("");
+  const rows = d.customers.filter(c => ufilter === "all" || c.balance > 0);
+  put($("#ud"), rows.map(c => `<article class="card ${c.balance > 0 ? "owe" : ""}"><div class="top"><div class="id"><span class="av">${ini(c.name)}</span><div><h3>${esc(c.name)}</h3><p class="sub">${esc(c.mobile || "")}</p>${c.last ? `<p class="sub">शेवटची भेट: ${esc(c.last)}</p>` : ""}</div></div><div class="owed">${c.balance > 0 ? `<b class="due">${rs(c.balance)}</b><small>बाकी</small>` : `<span class="chip ok">बाकी नाही</span>`}</div></div>
+  <div class="acts three"><button class="ghost mini" data-act="custHist" data-id="${c.id}">इतिहास</button>${c.balance > 0 ? `<button class="go mini" data-act="pay" data-id="${c.id}" data-bal="${c.balance}" data-name="${esc(c.name)}">रक्कम जमा</button>` : ""}<button class="ghost mini" data-act="udhariAdd" data-id="${c.id}" data-name="${esc(c.name)}">उधार जोडा</button></div></article>`).join("") || EMPTY(ufilter === "owe" ? "कोणाकडेही उधार बाकी नाही." : "अजून ग्राहक नाहीत."));
+}
+
 /* ---------- barber: history & tracking ---------- */
 function historyView() {
   layout(`<h2 class="hi">इतिहास व हिशोब</h2><p class="lead">किती ग्राहक झाले, किती पैसे मिळाले आणि किती उधार आहे.</p><div id="stats" class="stats four"></div>`,
@@ -274,7 +313,7 @@ async function loadHistory() {
   const d = await api("/barber/history?range=" + hrange), s = d.summary;
   $("#rng").innerHTML = [["today", "आज"], ["week", "७ दिवस"], ["all", "सर्व"]].map(([k, l]) => `<button class="${hrange === k ? "on" : ""}" data-act="range" data-r="${k}">${l}</button>`).join("");
   stats([[s.done, "पूर्ण झालेले"], [s.billed, "एकूण बिल", "₹"], [s.collected, "जमा", "₹"], [s.outstanding, "एकूण उधार", "₹"]]);
-  put($("#hist"), d.rows.map(a => `<article class="card"><div class="top"><div class="id"><span class="av">${ini(a.customer)}</span><div><h3>${esc(a.customer)}</h3><p class="sub">${esc(a.when)}</p></div></div>${statusChip(a)}</div><p class="lines">${esc(a.items.join(", "))}</p>${a.status === "cancelled" ? `<p class="sub">कारण: ${esc(a.reason || "—")}</p>` : `<div class="meta"><span>${rs(a.total)}</span><span>भरले ${rs(a.paid)}</span><span>${mins(a.duration)}</span></div>`}</article>`).join("") || EMPTY("या कालावधीत काहीही नाही."));
+  put($("#hist"), (s.avg_min ? `<div class="meta"><span>सरासरी लागलेला वेळ ${mins(s.avg_min)}</span></div>` : "") + d.rows.map(a => `<article class="card"><div class="top"><div class="id"><span class="av">${ini(a.customer)}</span><div><h3>${esc(a.customer)}</h3><p class="sub">${esc(a.when)}</p></div></div>${statusChip(a)}</div><p class="lines">${esc(a.items.join(", "))}</p>${a.status === "cancelled" ? `<p class="sub">कारण: ${esc(a.reason || "—")}</p>` : `<div class="meta"><span>${rs(a.total)}</span><span>भरले ${rs(a.paid)}</span>${a.taken ? `<span>लागला ${mins(a.taken)}</span>` : ""}<span>अंदाजे ${mins(a.duration)}</span></div>`}</article>`).join("") || EMPTY("या कालावधीत काहीही नाही."));
 }
 
 /* ---------- customer: home + booking ---------- */
@@ -290,8 +329,8 @@ function customerView() {
     put($("#barbers"), (has ? `<p class="hint">नवीन बुकिंगसाठी आधी सध्याची भेट रद्द करा.</p>` : "") + (b.map(x => bcard(x, has)).join("") || EMPTY("सध्या कोणतेही न्हावी नाहीत.")));
   });
 }
-const mineCard = a => `<article class="card mine"><div class="qring">${a.kind === "queue" ? `<b>${a.pos}</b>` : ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे तुमची भेट</p><p class="big">${a.kind === "queue" ? (a.pos === 1 ? "तुम्ही पुढचे आहात" : "रांगेत तुमचा क्रमांक") : fmtT(a.time) + "<br><span class='k'>" + fmtD(a.date) + "</span>"}</p><p class="k">${esc(a.items.join(", "))}</p>
-  <div class="meta light"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>अंदाजे प्रतीक्षा ${mins(a.wait)}</span>` : ""}</div><button class="light mini" data-act="cancel" data-id="${a.id}">भेट रद्द करा</button></div></article>`;
+const mineCard = a => a.status === "in_progress" ? `<article class="card mine"><div class="qring">${ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे</p><p class="big">तुमची सेवा सुरू आहे</p><p class="k">${esc(a.items.join(", "))}</p><div class="meta dk"><span>${rs(a.total)}</span><span>अंदाजे ${mins(a.duration)}</span><span>सुरू होऊन <b class="tmr" data-s="${a.elapsed}" data-t="${Date.now()}">${fmtClock(a.elapsed)}</b></span></div></div></article>` : `<article class="card mine"><div class="qring">${a.kind === "queue" ? `<b>${a.pos}</b>` : ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे तुमची भेट</p><p class="big">${a.kind === "queue" ? (a.pos === 1 ? "तुम्ही पुढचे आहात" : "रांगेत तुमचा क्रमांक") : fmtT(a.time) + "<br><span class='k'>" + fmtD(a.date) + "</span>"}</p><p class="k">${esc(a.items.join(", "))}</p>
+  <div class="meta dk"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>अंदाजे प्रतीक्षा ${mins(a.wait)}</span>` : ""}</div><button class="light mini" data-act="cancel" data-id="${a.id}">भेट रद्द करा</button></div></article>`;
 const bcard = (x, has) => `<article class="card"><div class="top"><div class="id"><span class="av">${ini(x.name)}<i class="dot ${x.is_available ? "on" : ""}"></i></span><div><h3>${esc(x.name)}</h3><p class="sub">रांगेत ${x.queue} जण</p>${x.wait ? `<p class="sub">अंदाजे प्रतीक्षा ${mins(x.wait)}</p>` : ""}</div></div><span class="chip ${x.is_available ? "ok live" : "off"}">${x.is_available ? "उपलब्ध" : "अनुपलब्ध"}</span></div>
   <div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${x.is_available && !has && x.services ? "" : "disabled"}>सेवा निवडा व बुक करा</button></div>${x.services ? "" : `<p class="hint">या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.</p>`}</article>`;
 
@@ -326,7 +365,7 @@ function custHistoryView() {
     const d = await api("/my/history"), s = d.summary;
     stats([[s.done, "पूर्ण भेटी"], [s.spent, "एकूण खर्च", "₹"], [s.due, "बाकी उधार", "₹"]]);
     put($("#credits"), d.credits.map(c => `<article class="card owe"><div class="top"><div><h3>${esc(c.barber)}</h3><p class="sub">यांचे तुमच्याकडे बाकी</p></div><b class="due">${rs(c.due)}</b></div></article>`).join(""));
-    put($("#hist"), (d.rows.length ? `<h2 class="sec">भेटी</h2>` : "") + (d.rows.map(a => `<article class="card"><div class="top"><div><h3>${esc(a.barber)}</h3><p class="sub">${esc(a.when)}</p></div>${statusChip(a)}</div><p class="lines">${esc(a.items.join(", "))}</p>${a.status === "cancelled" ? `<p class="sub">कारण: ${esc(a.reason || "तुम्ही रद्द केली")}</p>` : `<div class="meta"><span>${rs(a.total)}</span><span>भरले ${rs(a.paid)}</span></div>`}</article>`).join("") || EMPTY("अजून कोणतीही भेट नाही.")));
+    put($("#hist"), (d.rows.length ? `<h2 class="sec">भेटी</h2>` : "") + (d.rows.map(a => `<article class="card"><div class="top"><div><h3>${esc(a.barber)}</h3><p class="sub">${esc(a.when)}</p></div>${statusChip(a)}</div><p class="lines">${esc(a.items.join(", "))}</p>${a.status === "cancelled" ? `<p class="sub">कारण: ${esc(a.reason || "तुम्ही रद्द केली")}</p>` : `<div class="meta"><span>${rs(a.total)}</span><span>भरले ${rs(a.paid)}</span>${a.taken ? `<span>लागला ${mins(a.taken)}</span>` : ""}</div>`}</article>`).join("") || EMPTY("अजून कोणतीही भेट नाही.")));
   });
 }
 
@@ -343,7 +382,11 @@ const acts = {
   pCode: d => { if (d.reg === "1" && !confirm("पासवर्ड रीसेट करायचा? जुना पासवर्ड बंद होईल आणि नवीन नोंदणी कोड मिळेल.")) return; run(async () => { await api(`${d.base}/${d.id}/code`, "POST"); refresh(); }); },
   pDel: (d, b) => { if (confirm("हे कायमचे हटवायचे का? त्यांच्या सर्व भेटी व हिशोबही हटतील.")) run(async () => { await api(`${d.base}/${d.id}`, "DELETE"); await leave(b); refresh(); }); },
   avail: () => run(async () => { const r = await api("/barber/availability", "PATCH", { is_available: !me.is_available }); me.is_available = r.is_available; paintAvail(); }),
+  start: d => run(async () => { await api(`/appointments/${d.id}/start`, "POST", {}); toast("भेट स्वीकारली, वेळ मोजला जात आहे"); refresh(); }),
   done: d => billDialog(byId[d.id]),
+  pmode: d => { pmode = d.m; const dl = $("dialog[open]"); if (!dl) return; const i = $("#paid", dl); if (d.m === "part" && i && +i.value === dl._a.total) { i.value = ""; setTimeout(() => i.focus(), 50); } dl._upd(); },
+  ufilter: d => { ufilter = d.f; refresh(); },
+  udhariAdd: d => ask(`उधार नोंदवा — ${esc(d.name)}`, [{ name: "amount", label: "उधार रक्कम (₹)", value: "", attrs: "required type=number inputmode=numeric min=1 max=1000000" }, { name: "note", label: "कारण / टीप (ऐच्छिक)", value: "", attrs: 'maxlength="100"' }], "नोंदवा", async v => { await api(`/barber/customers/${d.id}/udhari`, "POST", { amount: +v.amount, note: v.note || null }); toast("उधार नोंदवले"); refresh(); }),
   bcancel: d => cancelDialog(byId[d.id]),
   reason: d => { const i = $("dialog[open] #why"); if (i) { i.value = d.v; i.focus(); } },
   method: d => { method = d.m; const s = $("dialog[open] #mseg"); if (s) s.innerHTML = mseg(); },

@@ -23,6 +23,7 @@ OPEN_AT, CLOSE_AT = os.getenv("OPEN_AT", "10:00"), os.getenv("CLOSE_AT", "21:00"
 SLOT_MIN = int(os.getenv("SLOT_MINUTES", "30"))
 SECRET = os.getenv("SECRET_KEY", "dev-only-change-me")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
+ACTIVE = ("booked", "in_progress")
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_SERVICES = [("केस कापणे", 30), ("दाढी", 15), ("फॅन्सी दाढी", 30), ("स्पा", 45), ("ब्लीच", 30), ("हेअर कलर", 60)]
 MONTHS = ["", "जाने", "फेब्रु", "मार्च", "एप्रि", "मे", "जून", "जुलै", "ऑग", "सप्टें", "ऑक्टो", "नोव्हें", "डिसें"]
@@ -97,6 +98,8 @@ class Appointment(Base):
     total = Column(Integer, default=0)
     duration_min = Column(Integer, default=0)
     cancel_reason = Column(String(200))
+    started_at = Column(DateTime)  # set when the barber accepts and starts the service
+    taken_min = Column(Integer)  # real minutes the service took (started -> completed)
 
 
 class SlotHold(Base):  # one row per occupied slot; the unique key makes double-booking impossible
@@ -115,8 +118,9 @@ class Payment(Base):  # money received; credit (udhaar) = billed - received
     barber_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     customer_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     appointment_id = Column(Integer, ForeignKey("appointments.id"))
-    amount = Column(Integer, nullable=False)
-    method = Column(String(5), default="cash")
+    amount = Column(Integer, nullable=False)  # > 0 money received; < 0 udhari (credit) added by hand
+    method = Column(String(5), default="cash")  # cash | upi | debit
+    note = Column(String(100))
     created_at = Column(DateTime, default=now)
 
 
@@ -131,16 +135,23 @@ class Notification(Base):
     created_at = Column(DateTime, default=now)
 
 
-def migrate():  # add columns introduced after the first version, so existing databases keep working
+ADDED = {  # columns introduced after the first version, so existing databases keep working
+    "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
+                     "started_at": "TIMESTAMP", "taken_min": "INTEGER"},
+    "payments": {"note": "VARCHAR(100)"},
+}
+
+
+def migrate():
     insp = inspect(engine)
-    if "appointments" not in insp.get_table_names():
-        return
-    have = {c["name"] for c in insp.get_columns("appointments")}
-    add = {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)"}
+    tables = insp.get_table_names()
     with engine.begin() as c:
-        for k, v in add.items():
-            if k not in have:
-                c.execute(text(f"ALTER TABLE appointments ADD COLUMN {k} {v}"))
+        for t, cols in ADDED.items():
+            if t in tables:
+                have = {x["name"] for x in insp.get_columns(t)}
+                for k, v in cols.items():
+                    if k not in have:
+                        c.execute(text(f"ALTER TABLE {t} ADD COLUMN {k} {v}"))
 
 
 def get_db():
@@ -301,6 +312,11 @@ class CompleteIn(BaseModel):
     method: Literal["cash", "upi"] = "cash"
 
 
+class UdhariIn(BaseModel):
+    amount: int = Field(ge=1, le=1000000)
+    note: Optional[str] = Field(None, max_length=100)
+
+
 class PayIn(BaseModel):
     amount: int = Field(ge=1, le=1000000)
     method: Literal["cash", "upi"] = "cash"
@@ -434,16 +450,26 @@ def balance(db, barber_id, customer_id):
     return int(billed or 0) - int(paid or 0)
 
 
+def elapsed_sec(a):
+    return max(0, int((now() - a.started_at).total_seconds())) if a.started_at else 0
+
+
+def current_remaining(db, barber_id):  # minutes left on the service that is running right now
+    r = db.query(Appointment).filter_by(barber_id=barber_id, status="in_progress").first()
+    return max(0, (r.duration_min or 0) - elapsed_sec(r) // 60) if r else 0
+
+
 def queue_info(db, a):  # position in the queue and minutes of work ahead
     ahead = db.query(Appointment).filter(Appointment.barber_id == a.barber_id, Appointment.kind == "queue",
                                          Appointment.status == "booked", Appointment.id < a.id).all()
-    return len(ahead) + 1, sum(x.duration_min or 0 for x in ahead)
+    return len(ahead) + 1, current_remaining(db, a.barber_id) + sum(x.duration_min or 0 for x in ahead)
 
 
 def appt_out(db, a, customer=False, barber=False):
     total, paid = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0)
     d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[i["name"] for i in items_of(a)], lines=items_of(a),
              total=total, duration=a.duration_min or 0, paid=paid, due=(total - paid) if a.status == "completed" else 0,
+             taken=a.taken_min, elapsed=elapsed_sec(a) if a.status == "in_progress" else 0,
              reason=a.cancel_reason, when=fmt_dt(a.completed_at or a.created_at))
     if a.kind == "queue" and a.status == "booked":
         d["pos"], d["wait"] = queue_info(db, a)
@@ -464,7 +490,7 @@ def ensure_services(db, barber):
 
 
 def cancel_booked(db, u):
-    for a in db.query(Appointment).filter(Appointment.status == "booked", (Appointment.customer_id == u.id) | (Appointment.barber_id == u.id)):
+    for a in db.query(Appointment).filter(Appointment.status.in_(ACTIVE), (Appointment.customer_id == u.id) | (Appointment.barber_id == u.id)):
         a.status, a.cancel_reason, a.completed_at = "cancelled", "खाते निष्क्रिय केले", now()
         release(db, a)
         if u.role == "barber":
@@ -674,8 +700,9 @@ def barbers(u=Depends(need("customer")), db=Depends(get_db)):
     out = []
     for b in db.query(User).filter(User.role == "barber", User.is_active == True, User.password_hash.isnot(None)).order_by(User.name):  # noqa: E712
         q = db.query(Appointment).filter_by(barber_id=b.id, kind="queue", status="booked").all()
+        wait = current_remaining(db, b.id) + sum(x.duration_min or 0 for x in q)
         n = db.query(Service).filter(Service.barber_id == b.id, Service.is_active == True, Service.price > 0).count()  # noqa: E712
-        out.append(dict(id=b.id, name=b.name, is_available=b.is_available, queue=len(q), wait=sum(x.duration_min or 0 for x in q), services=n))
+        out.append(dict(id=b.id, name=b.name, is_available=b.is_available, queue=len(q), wait=wait, services=n))
     return out
 
 
@@ -691,7 +718,7 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
         raise HTTPException(404, "न्हावी सापडले नाहीत")
     if not bar.is_available:
         raise HTTPException(400, "हे न्हावी सध्या उपलब्ध नाहीत")
-    if db.query(Appointment).filter_by(customer_id=u.id, status="booked").first():
+    if db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(ACTIVE)).first():
         raise HTTPException(400, "तुमची एक भेट आधीच आरक्षित आहे. नवीन बुकिंगसाठी आधी ती रद्द करा")
     ids = set(b.service_ids)
     sv = db.query(Service).filter(Service.barber_id == bar.id, Service.is_active == True, Service.price > 0, Service.id.in_(ids)).all()  # noqa: E712
@@ -716,12 +743,12 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
 
 @app.get("/api/my/appointments")
 def mine(u=Depends(need("customer")), db=Depends(get_db)):
-    return [appt_out(db, a, barber=True) for a in db.query(Appointment).filter_by(customer_id=u.id, status="booked")]
+    return [appt_out(db, a, barber=True) for a in db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(ACTIVE))]
 
 
 @app.get("/api/my/history")
 def my_history(u=Depends(need("customer")), db=Depends(get_db)):
-    rows = db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status != "booked").order_by(Appointment.completed_at.desc()).limit(100).all()
+    rows = db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(("completed", "cancelled"))).order_by(Appointment.completed_at.desc()).limit(100).all()
     done = [a for a in rows if a.status == "completed"]
     credits = []
     for (bid,) in db.query(Appointment.barber_id).filter_by(customer_id=u.id, status="completed").distinct():
@@ -734,13 +761,15 @@ def my_history(u=Depends(need("customer")), db=Depends(get_db)):
 
 @app.get("/api/barber/appointments")
 def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
-    rows = db.query(Appointment).filter_by(barber_id=u.id, status="booked").all()
+    allrows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status.in_(ACTIVE)).all()
+    rows = [a for a in allrows if a.status == "booked"]
+    run_ = [a for a in allrows if a.status == "in_progress"]
     q = sorted((a for a in rows if a.kind == "queue"), key=lambda a: a.id)
     s = sorted((a for a in rows if a.kind == "slot"), key=lambda a: (a.slot_date, a.slot_time))
     start = datetime.combine(now().date(), datetime.min.time())
     done = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.completed_at >= start).all()
-    collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.created_at >= start).scalar()
-    return dict(queue=[appt_out(db, a, customer=True) for a in q], slots=[appt_out(db, a, customer=True) for a in s],
+    collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.amount > 0, Payment.created_at >= start).scalar()
+    return dict(running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[appt_out(db, a, customer=True) for a in s],
                 summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)))
 
 
@@ -754,20 +783,22 @@ def outstanding(db, bid):
 def barber_history(range_: Literal["today", "week", "all"] = Query("today", alias="range"), u=Depends(need("barber")), db=Depends(get_db)):
     today = datetime.combine(now().date(), datetime.min.time())
     start = {"today": today, "week": today - timedelta(days=6), "all": datetime(2000, 1, 1)}[range_]
-    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status != "booked", Appointment.completed_at >= start).order_by(Appointment.completed_at.desc()).limit(200).all()
+    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status.in_(("completed", "cancelled")), Appointment.completed_at >= start).order_by(Appointment.completed_at.desc()).limit(200).all()
     done = [a for a in rows if a.status == "completed"]
-    collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.created_at >= start).scalar()
-    return dict(summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)),
+    collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.amount > 0, Payment.created_at >= start).scalar()
+    taken = [a.taken_min for a in done if a.taken_min]
+    return dict(summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id),
+                             avg_min=round(sum(taken) / len(taken)) if taken else 0),
                 rows=[appt_out(db, a, customer=True) for a in rows])
 
 
 @app.get("/api/barber/customers/{cid}/history")
 def customer_history(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     c = my_customer(db, u, cid)
-    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.customer_id == cid, Appointment.status != "booked").order_by(Appointment.completed_at.desc()).limit(100).all()
+    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.customer_id == cid, Appointment.status.in_(("completed", "cancelled"))).order_by(Appointment.completed_at.desc()).limit(100).all()
     pays = db.query(Payment).filter_by(barber_id=u.id, customer_id=cid).order_by(Payment.id.desc()).limit(100).all()
     return dict(name=c.name, balance=balance(db, u.id, cid), rows=[appt_out(db, a) for a in rows],
-                payments=[dict(amount=p.amount, method=p.method, when=fmt_dt(p.created_at), settlement=p.appointment_id is None) for p in pays])
+                payments=[dict(amount=abs(p.amount), method=p.method, when=fmt_dt(p.created_at), kind="debit" if p.amount < 0 else "paid", note=p.note, settlement=p.appointment_id is None and p.amount > 0) for p in pays])
 
 
 @app.post("/api/barber/customers/{cid}/payment")
@@ -782,9 +813,30 @@ def settle(cid: int, b: PayIn, u=Depends(need("barber")), db=Depends(get_db)):
     return {"balance": bal - b.amount}
 
 
+@app.get("/api/barber/udhari")
+def udhari(u=Depends(need("barber")), db=Depends(get_db)):
+    dealt = db.query(Appointment.customer_id).filter(Appointment.barber_id == u.id)
+    rows = []
+    for c in db.query(User).filter(User.role == "customer", (User.created_by == u.id) | User.id.in_(dealt)):
+        last = db.query(func.max(Appointment.completed_at)).filter_by(barber_id=u.id, customer_id=c.id, status="completed").scalar()
+        rows.append(dict(id=c.id, name=c.name, mobile=c.mobile, balance=balance(db, u.id, c.id), last=fmt_dt(last) if last else None))
+    rows.sort(key=lambda r: (-r["balance"], r["name"]))
+    return dict(total=sum(max(0, r["balance"]) for r in rows), count=sum(1 for r in rows if r["balance"] > 0), customers=rows)
+
+
+@app.post("/api/barber/customers/{cid}/udhari")
+def add_udhari(cid: int, b: UdhariIn, u=Depends(need("barber")), db=Depends(get_db)):
+    my_customer(db, u, cid)
+    bal = balance(db, u.id, cid)
+    db.add(Payment(barber_id=u.id, customer_id=cid, amount=-b.amount, method="debit", note=(b.note or "").strip() or None))
+    notify(db, cid, "उधार नोंदवले", f"{u.name} यांच्याकडे ₹{b.amount} उधार नोंदवले. एकूण बाकी ₹{bal + b.amount}.", "payment")
+    db.commit()
+    return {"balance": bal + b.amount}
+
+
 def own_booking(db, u, aid):
     a = db.get(Appointment, aid)
-    if not a or a.status != "booked" or u.id not in (a.customer_id, a.barber_id):
+    if not a or a.status not in ACTIVE or u.id not in (a.customer_id, a.barber_id):
         raise HTTPException(404, "भेट सापडली नाही")
     return a
 
@@ -792,6 +844,8 @@ def own_booking(db, u, aid):
 @app.post("/api/appointments/{aid}/cancel")
 def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depends(get_db)):
     a = own_booking(db, u, aid)
+    if u.role == "customer" and a.status == "in_progress":
+        raise HTTPException(400, "सेवा सुरू झाली आहे, आता रद्द करता येणार नाही")
     reason = (b.reason or "").strip()
     if u.role == "barber" and len(reason) < 2:
         raise HTTPException(400, "रद्द करण्याचे कारण लिहा")
@@ -806,6 +860,8 @@ def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depen
 @app.post("/api/appointments/{aid}/reschedule")
 def reschedule(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(get_db)):
     a = own_booking(db, u, aid)
+    if a.status != "booked":
+        raise HTTPException(400, "सुरू झालेल्या सेवेची वेळ बदलता येत नाही")
     d, s = check_when(b.date, b.time, a.duration_min)
     old = fmt_slot(a.slot_date, a.slot_time) if a.kind == "slot" else "रांग"
     release(db, a)
@@ -823,18 +879,34 @@ def reschedule(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(
     return {"ok": True}
 
 
+@app.post("/api/appointments/{aid}/start")  # barber accepts the appointment: the timer starts now
+def start(aid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    a = own_booking(db, u, aid)
+    if a.barber_id != u.id or a.status != "booked":
+        raise HTTPException(400, "ही भेट आधीच सुरू झाली आहे")
+    if db.query(Appointment).filter_by(barber_id=u.id, status="in_progress").first():
+        raise HTTPException(400, "आधी सुरू असलेली सेवा पूर्ण करा")
+    a.status, a.started_at = "in_progress", now()
+    notify(db, a.customer_id, "तुमची सेवा सुरू झाली", f"{u.name} यांनी तुमची भेट स्वीकारली आणि सेवा सुरू केली.", "start")
+    db.commit()
+    return {"ok": True}
+
+
 @app.post("/api/appointments/{aid}/complete")
 def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_db)):
     a = own_booking(db, u, aid)
+    if a.status != "in_progress":
+        raise HTTPException(400, "आधी 'स्वीकारा व सुरू करा' दाबा")
     total = a.total or 0
     if b.paid > total:
         raise HTTPException(400, "भरलेली रक्कम बिलापेक्षा जास्त असू शकत नाही")
     a.status, a.completed_at = "completed", now()
+    a.taken_min = max(1, round((a.completed_at - a.started_at).total_seconds() / 60)) if a.started_at else None
     release(db, a)
     if b.paid:
         db.add(Payment(barber_id=u.id, customer_id=a.customer_id, appointment_id=a.id, amount=b.paid, method=b.method))
     due = total - b.paid
-    notify(db, a.customer_id, "सेवा पूर्ण झाली", f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + ". धन्यवाद!", "done")
+    notify(db, a.customer_id, "सेवा पूर्ण झाली", f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + (f". लागलेला वेळ {a.taken_min} मिनिटे" if a.taken_min else "") + ". धन्यवाद!", "done")
     db.commit()
     return {"ok": True}
 

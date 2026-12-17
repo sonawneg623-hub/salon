@@ -23,7 +23,7 @@ Push to GitHub > New > Blueprint (uses `render.yaml`) > set `DATABASE_URL`, `ADM
 ## Pages (real URLs)
 - `/login`, `/register`, `/register/barber`
 - Admin: `/admin`
-- Barber: `/barber` (today), `/barber/customers`, `/barber/services`, `/barber/history`
+- Barber: `/barber` (today), `/barber/customers`, `/barber/services`, `/barber/udhari`, `/barber/history`
 - Customer: `/customer`, `/customer/history`
 Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/login`, and a role can only open its own pages.
 
