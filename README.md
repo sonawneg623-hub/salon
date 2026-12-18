@@ -1,4 +1,4 @@
-# सलून बुकिंग (Marathi PWA) — FastAPI + Postgres (Supabase)
+# Raj Faded Studio — Marathi salon booking PWA (FastAPI + Postgres/Supabase)
 
 UI is Marathi only. Roles: admin, barber (न्हावी), customer (ग्राहक).
 
@@ -38,4 +38,4 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - **Notifications:** the customer gets a bell notification for cancel (with reason), reschedule (old and new time), bill, and credit payments. With permission, the phone also shows a notification while the app is open or installed. True push while the app is fully closed needs Web Push (VAPID keys), which is not included.
 - **Tracking:** barber history (today / 7 days / all) shows completed count, billed, received and outstanding credit; each customer has a history and a "collect payment" action; customers see their own history and what they owe.
 - Existing databases are upgraded automatically on startup (new columns/tables are added).
-- Salon hours/slot length: `OPEN_AT`, `CLOSE_AT`, `SLOT_MINUTES` (IST). App name: `APP` in `static/app.js`.
+- Salon hours/slot length: `OPEN_AT`, `CLOSE_AT`, `SLOT_MINUTES` (IST). Studio name: `APP` in `static/app.js` and `static/manifest.json`; logo and icons live in `static/` (`logo-gold.webp`, `emblem.webp`, `icon-*.png`).

@@ -1,5 +1,5 @@
 "use strict";
-const APP = "सलून बुकिंग";
+const APP = "Raj Faded Studio";
 const $ = (s, e = document) => e.querySelector(s);
 const $$ = (s, e = document) => [...e.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
@@ -88,8 +88,8 @@ const CNAV = [["/customer", ico.home, "होम"], ["/customer/history", ico.hi
 
 function layout(hero, body, navHtml = "") {
   $("#app").className = navHtml ? "hasnav" : "";
-  $("#app").innerHTML = `<header class="hdr"><div class="pole"></div><div class="bar wrap"><div class="brand"><i class="mark"></i>${APP}</div><div class="hr">${me.role === "customer" ? `<button class="bell" data-act="bell" aria-label="सूचना">${ico.bell}<b id="badge" hidden>0</b></button>` : ""}<button class="link" data-act="logout">बाहेर पडा</button></div></div></header><section class="hero2"><div class="wrap">${hero}</div></section><main class="wrap">${body}</main>${navHtml}`;
-  paintBell();
+  $("#app").innerHTML = `<header class="hdr"><div class="pole"></div><div class="bar wrap"><div class="brand"><img class="emb" src="/static/emblem.webp" alt=""><span>RAJ FADED STUDIO</span></div><div class="hr"><button class="ghost mini" data-act="install" id="inst" hidden>ॲप इंस्टॉल करा</button>${me.role === "customer" ? `<button class="bell" data-act="bell" aria-label="सूचना">${ico.bell}<b id="badge" hidden>0</b></button>` : ""}<button class="link" data-act="logout">बाहेर पडा</button></div></div></header><section class="hero2"><div class="wrap">${hero}</div></section><main class="wrap">${body}</main>${navHtml}`;
+  paintBell(); paintInstall();
 }
 function modal(html, id) { const d = document.createElement("dialog"); if (id) d.id = id; d.innerHTML = html; document.body.append(d); d.addEventListener("close", () => d.remove()); d.showModal(); return d; }
 function ask(title, fields, ok, fn) {
@@ -107,6 +107,17 @@ const mseg = () => `<button type="button" class="${method === "cash" ? "on" : ""
 const dateChips = (dates, sel, act) => `<div class="dates">${dates.map((x, i) => `<button type="button" class="${x === sel ? "on" : ""}" data-act="${act}" data-date="${x}">${dayLbl(x, i)}</button>`).join("")}</div>`;
 const slotGrid = (slots, sel, act) => `<div class="slots">${slots.map((s, i) => { const [p, t] = tparts(s.time); return `<button type="button" style="--i:${i}" class="${s.time === sel ? "pick" : ""}" ${s.free ? "" : "disabled"} data-act="${act}" data-time="${s.time}"><small>${p}</small><b>${t}</b></button>`; }).join("")}</div>`;
 const statusChip = a => a.status === "cancelled" ? `<span class="chip off">रद्द</span>` : a.due === 0 ? `<span class="chip ok">पूर्ण भरले</span>` : `<span class="chip warn">${a.paid ? "अंशतः · " : "उधार · "}बाकी ${rs(a.due)}</span>`;
+
+/* ---------- install as an app (PWA) ---------- */
+let deferredInstall = null;
+const standalone = () => matchMedia("(display-mode:standalone)").matches || navigator.standalone;
+function paintInstall() {
+  const can = !!deferredInstall && !standalone();
+  $$("#inst,#inst2").forEach(b => { b.hidden = !can; });
+  const h = $("#ioshint"); if (h) h.hidden = !(/iphone|ipad|ipod/i.test(navigator.userAgent) && !standalone());
+}
+window.addEventListener("beforeinstallprompt", e => { e.preventDefault(); deferredInstall = e; paintInstall(); });
+window.addEventListener("appinstalled", () => { deferredInstall = null; paintInstall(); toast("ॲप इंस्टॉल झाले"); });
 
 /* ---------- notifications (customer) ---------- */
 function paintBell() { const b = $("#badge"); if (b) { b.textContent = nData.unread; b.hidden = !nData.unread; } }
@@ -136,7 +147,7 @@ function authView(mode = "login", role = "customer") {
   clearInterval(timer);
   const reg = mode === "register";
   $("#app").className = "authwrap";
-  $("#app").innerHTML = `<div class="pole"></div><section class="hero2"><div class="wrap"><div class="pole3d" aria-hidden="true"></div><h1 class="bigbrand">${APP}</h1><p class="lead">रांगेत उभे राहू नका, तुमची वेळ आरक्षित करा.</p></div></section>
+  $("#app").innerHTML = `<div class="pole"></div><section class="hero2"><div class="wrap"><h1 class="sr-only">${APP}</h1><div class="herologo"><img src="/static/logo-gold.webp" alt="${APP}" width="640" height="516"><i class="shine"></i></div><p class="lead">रांगेत उभे राहू नका, तुमची वेळ आरक्षित करा.</p></div></section>
   <div class="sheet"><div class="tabs"><a data-link href="/login" class="${reg ? "" : "on"}">लॉगिन</a><a data-link href="/register" class="${reg ? "on" : ""}">नोंदणी</a></div>
   <form id="af">
    ${reg ? `<div class="seg"><a data-link href="/register/customer" class="${role === "customer" ? "on" : ""}">ग्राहक</a><a data-link href="/register/barber" class="${role === "barber" ? "on" : ""}">न्हावी</a></div><p class="hint">तुम्हाला मिळालेला नोंदणी कोड येथे टाका.</p>` : ""}
@@ -144,7 +155,9 @@ function authView(mode = "login", role = "customer") {
    ${reg ? `<label>नोंदणी कोड<input name="code" autocapitalize="characters" maxlength="12" required></label>` : ""}
    ${reg && role === "customer" ? `<label>मोबाईल नंबर (१० अंकी)<input name="mobile" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}" required></label><p class="hint" style="margin-top:-6px">एका मोबाईल नंबरवर एकच ग्राहक खाते असू शकते.</p>` : ""}
    <label>पासवर्ड<input name="password" type="password" minlength="6" autocomplete="${reg ? "new-password" : "current-password"}" required></label>
-   <p class="err" id="ae"></p><button class="primary wide">${reg ? "नोंदणी करा" : "लॉगिन करा"}</button></form></div>`;
+   <p class="err" id="ae"></p><button class="primary wide">${reg ? "नोंदणी करा" : "लॉगिन करा"}</button></form>
+  <button class="ghost wide" data-act="install" id="inst2" hidden style="margin-top:12px">ॲप इंस्टॉल करा</button><p class="hint" id="ioshint" hidden>iPhone वर: खाली शेअर बटण दाबा, नंतर “Add to Home Screen” निवडा.</p></div>`;
+  paintInstall();
   $("#af").onsubmit = async e => {
     e.preventDefault();
     try { me = await api(reg ? "/register/" + role : "/login", "POST", Object.fromEntries(new FormData(e.target))); go(HOME[me.role], true); }
@@ -371,6 +384,7 @@ function custHistoryView() {
 
 /* ---------- actions ---------- */
 const acts = {
+  install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice.catch(() => {}); deferredInstall = null; paintInstall(); },
   logout: () => run(async () => { await api("/logout", "POST"); me = null; stopNotif(); go("/login", true); }),
   close: () => $("dialog[open]:last-of-type")?.close(),
   copy: d => navigator.clipboard?.writeText(d.v).then(() => toast("कोड कॉपी झाला")),

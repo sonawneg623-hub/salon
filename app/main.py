@@ -940,6 +940,11 @@ def sw():
     return FileResponse(BASE / "static" / "sw.js", media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
 
+@app.get("/favicon.ico")
+def favicon():
+    return FileResponse(BASE / "static" / "icon-192.png")
+
+
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
 
