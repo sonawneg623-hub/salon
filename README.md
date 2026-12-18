@@ -11,14 +11,16 @@ uvicorn app.main:app --reload
 ```
 With `DATABASE_URL` empty it uses a local `salon.db` (SQLite). Open http://localhost:8000 and log in with ADMIN_USERNAME / ADMIN_PASSWORD (the admin is created on first start).
 
-## Supabase (database)
-Supabase is PostgreSQL, not SQLite. Project Settings > Database > Connection string > **Session pooler**
-(works on Render; the direct host is IPv6-only). Use it as `DATABASE_URL`, e.g.
-`postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`.
-Tables are created automatically on startup.
-
-## Render (web service)
-Push to GitHub > New > Blueprint (uses `render.yaml`) > set `DATABASE_URL`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`. HTTPS is automatic, so the PWA is installable. Free tier sleeps after idle, so the first request is slow.
+## Deploy: Supabase (database) + Render (web service)
+1. **Supabase:** create a project (save the database password; prefer letters and digits, otherwise URL-encode special characters such as `@` -> `%40`). Click **Connect** at the top of the project page and copy the **Session pooler** string:
+   `postgresql://postgres.<project-ref>:<password>@aws-<n>-<region>.pooler.supabase.com:5432/postgres`
+   Do not use the "Direct connection" string: it is IPv6-only and Render cannot reach it.
+2. **GitHub:** push this folder to a (private) GitHub repository. `.gitignore` already keeps `.env` and `salon.db` out.
+3. **Render:** New > Blueprint > pick the repo (it reads `render.yaml`) and fill in the three prompted values:
+   `DATABASE_URL` (the Supabase string above), `ADMIN_USERNAME`, `ADMIN_PASSWORD`. `SECRET_KEY` is generated automatically.
+4. When the deploy is live, open `https://<your-service>.onrender.com`, log in as the admin, and add the first barber.
+Tables are created automatically on first start, and row-level security is switched on for all of them so Supabase's public API cannot read your data (the app connects as the table owner, so it is unaffected).
+Free plans: the Render web service sleeps after 15 idle minutes (first visit then takes about a minute), and a free Supabase project can be paused after a period of inactivity.
 
 ## Pages (real URLs)
 - `/login`, `/register`, `/register/barber`

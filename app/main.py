@@ -91,7 +91,7 @@ class Appointment(Base):
     kind = Column(String(5), nullable=False)  # queue | slot
     slot_date = Column(String(10))
     slot_time = Column(String(5))
-    status = Column(String(10), default="booked", nullable=False)  # booked | completed | cancelled
+    status = Column(String(12), default="booked", nullable=False)  # booked | completed | cancelled
     created_at = Column(DateTime, default=now)
     completed_at = Column(DateTime)  # also used as the cancel time
     items = Column(Text)  # JSON snapshot of chosen services (name, price, duration)
@@ -145,13 +145,18 @@ ADDED = {  # columns introduced after the first version, so existing databases k
 def migrate():
     insp = inspect(engine)
     tables = insp.get_table_names()
+    todo = []  # inspect first, then change: reading the schema while a DDL transaction holds locks would block
+    for t, cols in ADDED.items():
+        if t in tables:
+            have = {x["name"] for x in insp.get_columns(t)}
+            todo += [f"ALTER TABLE {t} ADD COLUMN {k} {v}" for k, v in cols.items() if k not in have]
+    if not sqlite and "appointments" in tables:  # databases created before this fix have a too-short status column
+        st = next(x for x in insp.get_columns("appointments") if x["name"] == "status")
+        if (getattr(st["type"], "length", 12) or 12) < 12:
+            todo.append("ALTER TABLE appointments ALTER COLUMN status TYPE VARCHAR(12)")
     with engine.begin() as c:
-        for t, cols in ADDED.items():
-            if t in tables:
-                have = {x["name"] for x in insp.get_columns(t)}
-                for k, v in cols.items():
-                    if k not in have:
-                        c.execute(text(f"ALTER TABLE {t} ADD COLUMN {k} {v}"))
+        for q in todo:
+            c.execute(text(q))
 
 
 def get_db():
@@ -333,6 +338,10 @@ def person(u):
 async def lifespan(app):
     Base.metadata.create_all(engine)
     migrate()
+    if not sqlite:  # Supabase: keep every table closed to its public Data API (the app itself connects as the table owner, which is unaffected)
+        with engine.begin() as c:
+            for t in Base.metadata.tables:
+                c.execute(text(f'ALTER TABLE "{t}" ENABLE ROW LEVEL SECURITY'))
     au, ap = os.getenv("ADMIN_USERNAME"), os.getenv("ADMIN_PASSWORD")
     with SessionLocal() as db:
         if au and ap and not db.query(User).filter_by(role="admin").first():
