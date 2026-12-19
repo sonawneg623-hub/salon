@@ -1,14 +1,14 @@
 {
  "name": "Raj Faded Studio",
- "short_name": "Faded Studio",
+ "short_name": "Raj Faded Studio",
  "description": "Raj Faded Studio — सलून बुकिंग, रांग आणि हिशोब",
  "lang": "mr",
  "start_url": "/",
  "scope": "/",
  "display": "standalone",
  "orientation": "portrait",
- "background_color": "#070B16",
- "theme_color": "#070B16",
+ "background_color": "#050505",
+ "theme_color": "#050505",
  "icons": [
   {
    "src": "/static/icon-192.png",

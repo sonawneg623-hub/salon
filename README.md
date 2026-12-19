@@ -39,3 +39,6 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - **Tracking:** barber history (today / 7 days / all) shows completed count, billed, received and outstanding credit; each customer has a history and a "collect payment" action; customers see their own history and what they owe.
 - Existing databases are upgraded automatically on startup (new columns/tables are added).
 - Salon hours/slot length: `OPEN_AT`, `CLOSE_AT`, `SLOT_MINUTES` (IST). Studio name: `APP` in `static/app.js` and `static/manifest.json`; logo and icons live in `static/` (`logo-gold.webp`, `emblem.webp`, `icon-*.png`).
+
+## Themes
+`static/style.css` is the black-and-gold luxury theme. The earlier multicolour theme is kept as `static/themes/multicolor.css`: to use it, copy that file over `static/style.css` (the page markup is the same) and bump the `?v=` number in `static/index.html`.
