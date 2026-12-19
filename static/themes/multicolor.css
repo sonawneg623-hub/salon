@@ -212,3 +212,11 @@ dialog h3{font-family:var(--serif);font-weight:400;font-size:1.35rem}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 [hidden]{display:none!important}
 @media (prefers-reduced-motion:reduce){*,::before,::after{animation:none!important;transition:none!important}}
+
+/* show / hide password */
+.pw{position:relative;display:block;margin-top:5px}.pw input{margin-top:0;padding-right:54px}
+.eye{position:absolute;top:5px;right:5px;bottom:5px;min-height:0;width:42px;padding:0;border:0;border-radius:11px;background:transparent;color:var(--muted)}
+.eye svg{width:22px;height:22px}.eye:hover,.eye:focus-visible{color:var(--ink);background:rgba(255,255,255,.07)}
+.authwrap{min-height:100vh;display:flex;flex-direction:column}
+.authwrap .sheet{flex:1;width:100%}
+@media(min-width:700px){.authwrap .sheet{flex:none}}

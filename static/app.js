@@ -24,6 +24,8 @@ const ico = {
   history: svg('<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/>'),
   tag: svg('<path d="M20 13l-7 7-9-9V4h7z"/><circle cx="8" cy="8" r="1.4"/>'),
   wallet: svg('<path d="M3 7a2 2 0 0 1 2-2h13v4"/><path d="M3 7v11a2 2 0 0 0 2 2h14V9H5a2 2 0 0 1-2-2z"/><circle cx="16" cy="14.5" r="1.2"/>'),
+  eye: svg('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
+  eyeoff: svg('<path d="M3 3l18 18"/><path d="M10.6 6.1A10.6 10.6 0 0 1 12 6c6.4 0 10 6 10 6a17 17 0 0 1-3.2 3.9"/><path d="M6.6 6.7C3.9 8.5 2 12 2 12s3.6 6 10 6c1.6 0 3-.4 4.2-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>'),
   bell: svg('<path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 20a2 2 0 0 0 4 0"/>'),
 };
 let me = null, timer = null, reload = async () => {}, people = [], bk = null, rsch = null, svcs = [], byId = {};
@@ -159,7 +161,7 @@ function authView(mode = "login", role = "customer") {
    <label>वापरकर्ता नाव<input name="username" autocomplete="username" autocapitalize="none" required></label>
    ${reg ? `<label>नोंदणी कोड<input name="code" autocapitalize="characters" maxlength="12" required></label>` : ""}
    ${reg && role === "customer" ? `<label>मोबाईल नंबर (१० अंकी)<input name="mobile" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}" required></label><p class="hint" style="margin-top:-6px">एका मोबाईल नंबरवर एकच ग्राहक खाते असू शकते.</p>` : ""}
-   <label>पासवर्ड<input name="password" type="password" minlength="6" autocomplete="${reg ? "new-password" : "current-password"}" required></label>
+   <label>पासवर्ड<span class="pw"><input name="password" type="password" minlength="6" autocomplete="${reg ? "new-password" : "current-password"}" required><button type="button" class="eye" data-act="eye" aria-label="पासवर्ड दाखवा">${ico.eye}</button></span></label>
    <p class="err" id="ae"></p><button class="primary wide">${reg ? "नोंदणी करा" : "लॉगिन करा"}</button></form>
   <button class="ghost wide" data-act="install" id="inst2" hidden style="margin-top:12px">ॲप इंस्टॉल करा</button><p class="hint" id="ioshint" hidden>iPhone वर: खाली शेअर बटण दाबा, नंतर “Add to Home Screen” निवडा.</p></div>`;
   paintInstall();
@@ -389,6 +391,7 @@ function custHistoryView() {
 
 /* ---------- actions ---------- */
 const acts = {
+  eye: (d, b) => { const i = b.parentElement.querySelector("input"), show = i.type === "password"; i.type = show ? "text" : "password"; b.innerHTML = show ? ico.eyeoff : ico.eye; b.setAttribute("aria-label", show ? "पासवर्ड लपवा" : "पासवर्ड दाखवा"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); },
   install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice.catch(() => {}); deferredInstall = null; paintInstall(); },
   logout: () => run(async () => { await api("/logout", "POST"); me = null; stopNotif(); go("/login", true); }),
   close: () => $("dialog[open]:last-of-type")?.close(),
