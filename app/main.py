@@ -1,8 +1,10 @@
 """सलून बुकिंग — FastAPI backend (admin / barber / customer)."""
-import json, math, os, re, secrets
+import base64, json, math, os, re, secrets
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 from typing import Annotated, Literal, Optional
 from zoneinfo import ZoneInfo
 
@@ -12,7 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field
-from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint,
+from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint,
                         create_engine, func, inspect, text)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -71,6 +73,7 @@ class User(Base):
     is_available = Column(Boolean, default=False, nullable=False)
     created_by = Column(Integer, ForeignKey("users.id"))
     created_at = Column(DateTime, default=now)
+    token_version = Column(Integer, default=0)  # bumped on password set/reset and deactivation: older JWTs stop working
 
 
 class Service(Base):  # each barber sets their own services, prices and durations
@@ -135,10 +138,34 @@ class Notification(Base):
     created_at = Column(DateTime, default=now)
 
 
+class BarberQR(Base):  # the barber's own payment QR (JPG/PNG/1-page PDF, stored as JPEG) and UPI id
+    __tablename__ = "barber_qr"
+    barber_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    image = Column(LargeBinary)
+    mime = Column(String(20))
+    source = Column(String(4))  # jpg | png | pdf
+    upi_id = Column(String(100))
+    upi_name = Column(String(80))
+    updated_at = Column(DateTime, default=now)
+
+
+class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment only after the barber confirms
+    __tablename__ = "pay_claims"
+    id = Column(Integer, primary_key=True)
+    barber_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    customer_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    amount = Column(Integer, nullable=False)
+    utr = Column(String(30))
+    status = Column(String(10), default="pending", nullable=False)  # pending | confirmed | rejected
+    created_at = Column(DateTime, default=now)
+    decided_at = Column(DateTime)
+
+
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER"},
     "payments": {"note": "VARCHAR(100)"},
+    "users": {"token_version": "INTEGER DEFAULT 0"},
 }
 
 
@@ -180,16 +207,17 @@ def check_pw(p, h):
 
 
 def token_for(u):
-    return jwt.encode({"sub": str(u.id), "exp": datetime.now(timezone.utc) + timedelta(days=7)}, SECRET, algorithm="HS256")
+    return jwt.encode({"sub": str(u.id), "tv": u.token_version or 0, "iat": datetime.now(timezone.utc), "exp": datetime.now(timezone.utc) + timedelta(days=7)}, SECRET, algorithm="HS256")
 
 
 def current_user(request: Request, db=Depends(get_db)):
     try:
-        uid = int(jwt.decode(request.cookies.get("t", ""), SECRET, algorithms=["HS256"])["sub"])
+        data = jwt.decode(request.cookies.get("t", ""), SECRET, algorithms=["HS256"])
+        uid, tv = int(data["sub"]), int(data.get("tv", 0))
     except Exception:
         raise HTTPException(401, "कृपया लॉगिन करा")
     u = db.get(User, uid)
-    if not u or not u.is_active or not u.password_hash:
+    if not u or not u.is_active or not u.password_hash or (u.token_version or 0) != tv:
         raise HTTPException(401, "कृपया लॉगिन करा")
     return u
 
@@ -327,6 +355,32 @@ class PayIn(BaseModel):
     method: Literal["cash", "upi"] = "cash"
 
 
+VPA = re.compile(r"^[A-Za-z0-9._\-]{2,64}@[A-Za-z][A-Za-z0-9.\-]{1,40}$")
+
+
+def _vpa(v):
+    v = v.strip()
+    if not VPA.match(v):
+        raise ValueError("UPI ID चुकीचा आहे (उदा. name@ybl)")
+    return v
+
+
+class QRIn(BaseModel):
+    filename: str = Field("", max_length=160)
+    data: str = Field(max_length=6_000_000)  # base64
+
+
+class UpiIn(BaseModel):
+    upi_id: Annotated[str, AfterValidator(_vpa)]
+    upi_name: Optional[str] = Field(None, max_length=80)
+
+
+class ClaimIn(BaseModel):
+    barber_id: int
+    amount: int = Field(ge=1, le=1000000)
+    utr: Optional[str] = Field(None, max_length=30)
+
+
 def person(u):
     return dict(id=u.id, role=u.role, name=u.name, username=u.username, mobile=u.mobile, is_active=u.is_active,
                 is_available=u.is_available, registered=bool(u.password_hash),
@@ -415,6 +469,7 @@ def register(db, role, b, mobile=None):
             raise HTTPException(400, "हा मोबाईल नंबर आधीच दुसऱ्या ग्राहकाच्या खात्याशी जोडलेला आहे")
         u.mobile = mobile
     u.password_hash, u.invite_code = hash_pw(b.password), None
+    u.token_version = (u.token_version or 0) + 1
     try:
         db.commit()
     except IntegrityError:
@@ -565,6 +620,7 @@ def mount_people(prefix, role, guard, own_only):
             p.is_active = b.is_active
             if not b.is_active:
                 p.is_available = False
+                p.token_version = (p.token_version or 0) + 1
                 cancel_booked(db, p)
         save(db)
         return person(p)
@@ -573,6 +629,7 @@ def mount_people(prefix, role, guard, own_only):
     def recode(pid: int, who=Depends(guard), db=Depends(get_db)):
         p = find(db, who, pid)
         p.password_hash, p.invite_code, p.is_available = None, new_code(db), False
+        p.token_version = (p.token_version or 0) + 1
         save(db)
         return person(p)
 
@@ -585,6 +642,8 @@ def mount_people(prefix, role, guard, own_only):
         db.query(Payment).filter((Payment.customer_id == p.id) | (Payment.barber_id == p.id)).delete(synchronize_session=False)
         db.query(Appointment).filter((Appointment.customer_id == p.id) | (Appointment.barber_id == p.id)).delete(synchronize_session=False)
         db.query(Notification).filter_by(user_id=p.id).delete(synchronize_session=False)
+        db.query(PayClaim).filter((PayClaim.customer_id == p.id) | (PayClaim.barber_id == p.id)).delete(synchronize_session=False)
+        db.query(BarberQR).filter_by(barber_id=p.id).delete(synchronize_session=False)
         db.query(Service).filter_by(barber_id=p.id).delete(synchronize_session=False)
         db.query(User).filter(User.created_by == p.id).update({User.created_by: None}, synchronize_session=False)
         db.delete(p)
@@ -760,10 +819,11 @@ def my_history(u=Depends(need("customer")), db=Depends(get_db)):
     rows = db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(("completed", "cancelled"))).order_by(Appointment.completed_at.desc()).limit(100).all()
     done = [a for a in rows if a.status == "completed"]
     credits = []
-    for (bid,) in db.query(Appointment.barber_id).filter_by(customer_id=u.id, status="completed").distinct():
+    bids = {x for (x,) in db.query(Appointment.barber_id).filter_by(customer_id=u.id, status="completed")} | {x for (x,) in db.query(Payment.barber_id).filter_by(customer_id=u.id)}
+    for bid in bids:
         due, b = balance(db, bid, u.id), db.get(User, bid)
         if due > 0 and b:
-            credits.append(dict(barber=b.name, due=due))
+            credits.append(dict(barber=b.name, barber_id=bid, due=due, pending=pending_sum(db, bid, u.id)))
     return dict(summary=dict(done=len(done), spent=sum(a.total or 0 for a in done), due=sum(c["due"] for c in credits)),
                 credits=credits, rows=[appt_out(db, a, barber=True) for a in rows])
 
@@ -778,7 +838,8 @@ def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
     start = datetime.combine(now().date(), datetime.min.time())
     done = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.completed_at >= start).all()
     collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.amount > 0, Payment.created_at >= start).scalar()
-    return dict(running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[appt_out(db, a, customer=True) for a in s],
+    claims = [claim_out(db, c, customer=True) for c in db.query(PayClaim).filter_by(barber_id=u.id, status="pending").order_by(PayClaim.id)]
+    return dict(claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[appt_out(db, a, customer=True) for a in s],
                 summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)))
 
 
@@ -916,6 +977,206 @@ def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_
         db.add(Payment(barber_id=u.id, customer_id=a.customer_id, appointment_id=a.id, amount=b.paid, method=b.method))
     due = total - b.paid
     notify(db, a.customer_id, "सेवा पूर्ण झाली", f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + (f". लागलेला वेळ {a.taken_min} मिनिटे" if a.taken_min else "") + ". धन्यवाद!", "done")
+    db.commit()
+    return {"ok": True}
+
+
+# ---------- payments: barber QR + UPI id, customer "I paid" claims, barber confirmation ----------
+MAX_UPLOAD = 4_000_000
+
+
+def qr_image(raw):
+    from PIL import Image
+    if raw[:5] == b"%PDF-":
+        try:
+            import pypdfium2 as pdfium
+            pdf = pdfium.PdfDocument(raw)
+        except ImportError:
+            raise HTTPException(500, "PDF सपोर्ट सर्व्हरवर उपलब्ध नाही")
+        except Exception:
+            raise HTTPException(400, "PDF वाचता आली नाही")
+        if len(pdf) != 1:
+            raise HTTPException(400, "PDF मध्ये फक्त १ पान असावे")
+        w, h = pdf[0].get_size()
+        return pdf[0].render(scale=min(3.0, 2400 / max(w, h, 1))).to_pil().convert("RGB"), "pdf"
+    kind = "jpg" if raw[:3] == b"\xff\xd8\xff" else "png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else None
+    if not kind:
+        raise HTTPException(400, "फक्त JPG, PNG किंवा १ पानी PDF फाईल चालेल")
+    try:
+        Image.MAX_IMAGE_PIXELS = 30_000_000
+        img = Image.open(BytesIO(raw))
+        img.load()
+    except Exception:
+        raise HTTPException(400, "फोटो वाचता आला नाही")
+    if img.mode in ("RGBA", "LA", "P"):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, "white")
+        bg.paste(img, mask=img.split()[3])
+        img = bg
+    return img.convert("RGB"), kind
+
+
+def read_upi(img):  # find a upi://pay QR inside the picture and return (vpa, payee name)
+    try:
+        import numpy as np, zxingcpp
+    except ImportError:
+        return None, None
+    for im in (img, img.convert("L"), img.resize((img.width * 2, img.height * 2))):
+        for r in zxingcpp.read_barcodes(np.asarray(im)):
+            t = (r.text or "").strip()
+            if t.lower().startswith("upi://pay"):
+                q = parse_qs(urlparse(t).query)
+                pa = q.get("pa", [""])[0].strip()
+                if VPA.match(pa):
+                    return pa, (q.get("pn", [""])[0] or "").strip()[:80] or None
+    return None, None
+
+
+def qr_info(row):
+    return dict(has_qr=bool(row and row.image), upi_id=row.upi_id if row else None, upi_name=row.upi_name if row else None,
+                source=row.source if row else None, updated=int(row.updated_at.timestamp()) if row and row.updated_at else 0)
+
+
+def qr_response(row):
+    if not row or not row.image:
+        raise HTTPException(404, "QR सापडला नाही")
+    return Response(row.image, media_type=row.mime or "image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+
+
+@app.get("/api/barber/qr/info")
+def my_qr_info(u=Depends(need("barber")), db=Depends(get_db)):
+    return qr_info(db.get(BarberQR, u.id))
+
+
+@app.get("/api/barber/qr")
+def my_qr_image(u=Depends(need("barber")), db=Depends(get_db)):
+    return qr_response(db.get(BarberQR, u.id))
+
+
+@app.post("/api/barber/qr")
+def upload_qr(b: QRIn, u=Depends(need("barber")), db=Depends(get_db)):
+    try:
+        raw = base64.b64decode(b.data, validate=True)
+    except Exception:
+        raise HTTPException(400, "फाईल चुकीची आहे")
+    if not raw or len(raw) > MAX_UPLOAD:
+        raise HTTPException(400, "फाईल ४ MB पेक्षा लहान असावी")
+    img, src = qr_image(raw)
+    pa, pn = read_upi(img)
+    img.thumbnail((1400, 1400))
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=88, optimize=True)
+    row = db.get(BarberQR, u.id) or BarberQR(barber_id=u.id)
+    row.image, row.mime, row.source, row.updated_at = buf.getvalue(), "image/jpeg", src, now()
+    if pa:
+        row.upi_id, row.upi_name = pa, pn
+    db.add(row)
+    db.commit()
+    return dict(qr_info(row), decoded=bool(pa))
+
+
+@app.put("/api/barber/upi")
+def set_upi(b: UpiIn, u=Depends(need("barber")), db=Depends(get_db)):
+    row = db.get(BarberQR, u.id) or BarberQR(barber_id=u.id)
+    row.upi_id, row.upi_name, row.updated_at = b.upi_id, (b.upi_name or "").strip() or None, now()
+    db.add(row)
+    db.commit()
+    return qr_info(row)
+
+
+@app.delete("/api/barber/qr")
+def delete_qr(u=Depends(need("barber")), db=Depends(get_db)):
+    db.query(BarberQR).filter_by(barber_id=u.id).delete()
+    db.commit()
+    return {"ok": True}
+
+
+def pay_barber(db, bid):
+    b = db.get(User, bid)
+    if not b or b.role != "barber" or not b.is_active:
+        raise HTTPException(404, "न्हावी सापडले नाहीत")
+    return b
+
+
+@app.get("/api/barbers/{bid}/qr")
+def barber_qr_image(bid: int, u=Depends(need("customer")), db=Depends(get_db)):
+    pay_barber(db, bid)
+    return qr_response(db.get(BarberQR, bid))
+
+
+@app.get("/api/barbers/{bid}/pay-info")
+def pay_info(bid: int, u=Depends(need("customer")), db=Depends(get_db)):
+    return dict(qr_info(db.get(BarberQR, bid)), name=pay_barber(db, bid).name)
+
+
+def pending_sum(db, bid, cid):
+    return int(db.query(func.coalesce(func.sum(PayClaim.amount), 0)).filter_by(barber_id=bid, customer_id=cid, status="pending").scalar() or 0)
+
+
+def claim_out(db, c, customer=False, barber=False):
+    d = dict(id=c.id, amount=c.amount, utr=c.utr, status=c.status, receipt=f"R{c.id:05d}", when=fmt_dt(c.decided_at or c.created_at))
+    if customer:
+        cu = db.get(User, c.customer_id)
+        d.update(customer=cu.name if cu else "—", mobile=cu.mobile if cu else None, balance=balance(db, c.barber_id, c.customer_id))
+    if barber:
+        ba = db.get(User, c.barber_id)
+        d["barber"] = ba.name if ba else "—"
+    return d
+
+
+@app.post("/api/pay/claim")
+def pay_claim(b: ClaimIn, u=Depends(need("customer")), db=Depends(get_db)):
+    bar = pay_barber(db, b.barber_id)
+    free = balance(db, bar.id, u.id) - pending_sum(db, bar.id, u.id)
+    if free <= 0:
+        raise HTTPException(400, "या न्हाव्याकडे तुमची कोणतीही रक्कम बाकी नाही")
+    if b.amount > free:
+        raise HTTPException(400, f"रक्कम बाकी रकमेपेक्षा (₹{free}) जास्त असू शकत नाही")
+    utr = (b.utr or "").strip().upper()
+    if utr and not re.fullmatch(r"[A-Z0-9]{6,30}", utr):
+        raise HTTPException(400, "UTR / व्यवहार क्रमांक चुकीचा आहे")
+    if db.query(PayClaim).filter_by(barber_id=bar.id, customer_id=u.id, status="pending").count() >= 3:
+        raise HTTPException(400, "आधीची पेमेंट पडताळणी बाकी आहे, थोडा वेळ थांबा")
+    c = PayClaim(barber_id=bar.id, customer_id=u.id, amount=b.amount, utr=utr or None)
+    db.add(c)
+    db.flush()
+    notify(db, bar.id, "पेमेंट कळवले", f"{u.name} यांनी ₹{b.amount} भरल्याचे कळवले" + (f" (UTR {utr})" if utr else "") + ". कृपया तपासून पुष्टी द्या.", "payment")
+    db.commit()
+    return claim_out(db, c, barber=True)
+
+
+@app.get("/api/my/claims")
+def my_claims(u=Depends(need("customer")), db=Depends(get_db)):
+    return [claim_out(db, c, barber=True) for c in db.query(PayClaim).filter_by(customer_id=u.id).order_by(PayClaim.id.desc()).limit(50)]
+
+
+def pending_claim(db, u, cid):
+    c = db.query(PayClaim).filter_by(id=cid, barber_id=u.id, status="pending").first()
+    if not c:
+        raise HTTPException(404, "पेमेंट सापडले नाही")
+    return c
+
+
+@app.post("/api/barber/claims/{cid}/confirm")
+def claim_confirm(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    c = pending_claim(db, u, cid)
+    bal = balance(db, u.id, c.customer_id)
+    if c.amount > bal:
+        raise HTTPException(400, f"रक्कम बाकी उधारपेक्षा (₹{max(bal, 0)}) जास्त आहे. हे पेमेंट नाकारा.")
+    if c.utr and db.query(PayClaim).filter(PayClaim.utr == c.utr, PayClaim.status == "confirmed").first():
+        raise HTTPException(400, "हा UTR आधीच वापरला गेला आहे")
+    c.status, c.decided_at = "confirmed", now()
+    db.add(Payment(barber_id=u.id, customer_id=c.customer_id, amount=c.amount, method="upi", note=(f"UTR {c.utr}" if c.utr else "UPI (ग्राहकाने कळवले)")))
+    notify(db, c.customer_id, "पेमेंट मिळाले ✓", f"{u.name} यांना ₹{c.amount} मिळाले. पावती क्र. R{c.id:05d}. बाकी ₹{bal - c.amount}.", "payment")
+    db.commit()
+    return {"balance": bal - c.amount, "receipt": f"R{c.id:05d}"}
+
+
+@app.post("/api/barber/claims/{cid}/reject")
+def claim_reject(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    c = pending_claim(db, u, cid)
+    c.status, c.decided_at = "rejected", now()
+    notify(db, c.customer_id, "पेमेंट मिळाले नाही", f"{u.name} यांना ₹{c.amount} चे पेमेंट सापडले नाही. कृपया तपासा किंवा न्हाव्याशी बोला.", "payment")
     db.commit()
     return {"ok": True}
 

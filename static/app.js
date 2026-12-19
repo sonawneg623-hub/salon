@@ -26,8 +26,10 @@ const ico = {
   wallet: svg('<path d="M3 7a2 2 0 0 1 2-2h13v4"/><path d="M3 7v11a2 2 0 0 0 2 2h14V9H5a2 2 0 0 1-2-2z"/><circle cx="16" cy="14.5" r="1.2"/>'),
   eye: svg('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
   eyeoff: svg('<path d="M3 3l18 18"/><path d="M10.6 6.1A10.6 10.6 0 0 1 12 6c6.4 0 10 6 10 6a17 17 0 0 1-3.2 3.9"/><path d="M6.6 6.7C3.9 8.5 2 12 2 12s3.6 6 10 6c1.6 0 3-.4 4.2-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>'),
+  qr: svg('<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4z"/><path d="M14 14h3v3h-3zM20 14v6h-6"/>'),
   bell: svg('<path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 20a2 2 0 0 0 4 0"/>'),
 };
+let barberQR = null;
 let me = null, timer = null, reload = async () => {}, people = [], bk = null, rsch = null, svcs = [], byId = {};
 let method = "cash", hrange = "today", nSeen = -1, nTimer = null, nData = { unread: 0, items: [] };
 
@@ -79,7 +81,7 @@ function route() {
     if (p !== "/login") history.replaceState(null, "", "/login");
     return authView("login");
   }
-  if (me.role === "customer" && !nTimer) startNotif();
+  if (me.role !== "admin" && !nTimer) startNotif();
   const V = {
     admin: { "/admin": adminView },
     barber: { "/barber": () => barberView("today"), "/barber/customers": () => barberView("cust"), "/barber/services": servicesView, "/barber/udhari": udhariView, "/barber/history": historyView },
@@ -95,7 +97,7 @@ const CNAV = [["/customer", ico.home, "होम", "#F59E0B"], ["/customer/histo
 function layout(hero, body, navHtml = "") {
   document.body.dataset.role = me.role;
   $("#app").className = navHtml ? "hasnav" : "";
-  $("#app").innerHTML = `<header class="hdr"><div class="pole"></div><div class="bar wrap"><div class="brand"><img class="emb" src="/static/emblem.webp" alt=""><span>RAJ FADED STUDIO</span></div><div class="hr"><button class="ghost mini" data-act="install" id="inst" hidden>ॲप इंस्टॉल करा</button>${me.role === "customer" ? `<button class="bell" data-act="bell" aria-label="सूचना">${ico.bell}<b id="badge" hidden>0</b></button>` : ""}<button class="link" data-act="logout">बाहेर पडा</button></div></div></header><section class="hero2"><div class="wrap">${hero}</div></section><main class="wrap">${body}</main>${navHtml}`;
+  $("#app").innerHTML = `<header class="hdr"><div class="pole"></div><div class="bar wrap"><div class="brand"><img class="emb" src="/static/emblem.webp" alt=""><span>RAJ FADED STUDIO</span></div><div class="hr"><button class="ghost mini" data-act="install" id="inst" hidden>ॲप इंस्टॉल करा</button>${me.role !== "admin" ? `<button class="bell" data-act="bell" aria-label="सूचना">${ico.bell}<b id="badge" hidden>0</b></button>` : ""}<button class="link" data-act="logout">बाहेर पडा</button></div></div></header><section class="hero2"><div class="wrap">${hero}</div></section><main class="wrap">${body}</main>${navHtml}`;
   paintBell(); paintInstall();
 }
 function modal(html, id) { const d = document.createElement("dialog"); if (id) d.id = id; d.innerHTML = html; document.body.append(d); d.addEventListener("close", () => d.remove()); d.showModal(); return d; }
@@ -133,7 +135,7 @@ function sysNotify(n) {
   navigator.serviceWorker?.ready.then(r => r.showNotification(n.title, { body: n.body, icon: "/static/icon-192.png", tag: "n" + n.id })).catch(() => {});
 }
 async function pollNotif() {
-  if (me?.role !== "customer") return;
+  if (!me || me.role === "admin") return;
   try {
     const d = await api("/notifications");
     if (nSeen >= 0) d.items.filter(i => i.id > nSeen && !i.read).reverse().forEach(n => { toast(n.title, n.kind === "cancel"); sysNotify(n); });
@@ -236,7 +238,9 @@ async function loadToday() {
   const d = await api("/barber/appointments"), s = d.summary;
   running = d.running.length > 0;
   stats([[s.done, "आज पूर्ण", "", "violet"], [s.collected, "आज जमा", "₹", "emerald"], [s.outstanding, "एकूण उधार", "₹", "rose"]]);
-  put($("#today"), (running ? `<h2 class="sec">सध्या सुरू</h2>${d.running.map(runCard).join("")}` : "") + `<h2 class="sec">रांग <span class="count">${d.queue.length}</span></h2>${d.queue.map(apptCard).join("") || EMPTY("रांगेत कोणीही नाही.")}<h2 class="sec">आरक्षित वेळा <span class="count">${d.slots.length}</span></h2>${d.slots.map(apptCard).join("") || EMPTY("आरक्षित वेळा नाहीत.")}`);
+  const cl = d.claims || [];
+  $("a[href='/barber']")?.setAttribute("data-n", cl.length);
+  put($("#today"), (cl.length ? `<h2 class="sec">पेमेंट पडताळणी <span class="count">${cl.length}</span></h2>${cl.map(claimCard).join("")}` : "") + (running ? `<h2 class="sec">सध्या सुरू</h2>${d.running.map(runCard).join("")}` : "") + `<h2 class="sec">रांग <span class="count">${d.queue.length}</span></h2>${d.queue.map(apptCard).join("") || EMPTY("रांगेत कोणीही नाही.")}<h2 class="sec">आरक्षित वेळा <span class="count">${d.slots.length}</span></h2>${d.slots.map(apptCard).join("") || EMPTY("आरक्षित वेळा नाहीत.")}`);
 }
 
 /* ---------- barber: bill, cancel, reschedule, customer history, payments ---------- */
@@ -247,12 +251,12 @@ function billDialog(a) {
   <div class="took">लागलेला वेळ: <b>${fmtClock(a.elapsed + (Date.now() - a._t) / 1000)}</b> <small>(अंदाजे ${mins(a.duration)})</small></div>
   <div class="seg" id="pseg"></div>
   <div id="amtbox"><label>भरलेली रक्कम (₹)<input id="paid" type="number" inputmode="numeric" min="0" max="${a.total}" value="${a.total}"></label></div>
-  <div class="seg" id="mseg">${mseg()}</div><p id="due" class="duehint"></p><p class="err"></p>
+  <div class="seg" id="mseg">${mseg()}</div><button type="button" class="ghost wide mini" data-act="showqr" id="qrbtn">${ico.qr} ग्राहकाला पेमेंट QR दाखवा</button><p id="due" class="duehint"></p><p class="err"></p>
   <div class="row"><button class="ghost" data-act="close">मागे</button><button class="go" id="bgo">${ico.check} पूर्ण करा</button></div>`);
   const inp = $("#paid", d); d._a = a;
   d._upd = () => {
     $("#pseg", d).innerHTML = [["full", "पूर्ण भरले"], ["part", "अंशतः"], ["udhari", "पूर्ण उधार"]].map(([k, l]) => `<button type="button" class="${pmode === k ? "on" : ""}" data-act="pmode" data-m="${k}">${l}</button>`).join("");
-    $("#amtbox", d).hidden = pmode !== "part"; $("#mseg", d).hidden = pmode === "udhari";
+    $("#amtbox", d).hidden = pmode !== "part"; $("#mseg", d).hidden = pmode === "udhari"; $("#qrbtn", d).hidden = pmode === "udhari";
     d._paid = pmode === "full" ? a.total : pmode === "udhari" ? 0 : Math.max(0, Math.min(a.total, +inp.value || 0));
     const due = a.total - d._paid, e = $("#due", d);
     e.textContent = due ? `बाकी ${rs(due)} उधार म्हणून ${a.customer} यांच्या खात्यात नोंदवले जाईल` : "पूर्ण रक्कम मिळाली";
@@ -296,16 +300,77 @@ function payDialog(id, bal, name) {
 
 /* ---------- barber: services & prices ---------- */
 function servicesView() {
-  layout(`<h2 class="hi"><span class="gname">माझ्या सेवा</span></h2><p class="lead">प्रत्येक सेवेची किंमत आणि लागणारा वेळ तुम्ही ठरवा. चालू केलेल्या सेवाच ग्राहकांना दिसतील.</p><div id="stats" class="stats two"></div>`,
-    `<div class="sechead"><h2 class="sec">सेवा</h2><button class="primary" data-act="svAdd">${ico.plus} नवीन सेवा</button></div><div id="svcs">${SKEL}</div>`, nav(BNAV));
+  layout(`<h2 class="hi"><span class="gname">सेवा व पेमेंट QR</span></h2><p class="lead">सेवांची किंमत व वेळ ठरवा आणि ग्राहकांना पैसे देण्यासाठी तुमचा QR जोडा.</p><div id="stats" class="stats two"></div>`,
+    `<div id="qrbox"></div><div class="sechead"><h2 class="sec">सेवा</h2><button class="primary" data-act="svAdd">${ico.plus} नवीन सेवा</button></div><div id="svcs">${SKEL}</div>`, nav(BNAV));
   poll(loadServices);
 }
 async function loadServices() {
   svcs = await api("/barber/services");
+  paintQR(await api("/barber/qr/info"));
   stats([[svcs.filter(s => s.is_active).length, "चालू सेवा", "", "emerald"], [svcs.filter(s => !s.is_active).length, "बंद / किंमत बाकी", "", "amber"]]);
   put($("#svcs"), svcs.map((s, i) => `<article style="--c:${PAL[i % 6]}" class="card svcard ${s.is_active ? "" : "dim"}"><div class="top"><div><h3>${esc(s.name)}</h3><div class="meta"><span class="price">${s.price ? rs(s.price) : "किंमत ठरवा"}</span><span>${mins(s.duration_min)}</span></div></div><button class="sw dark" role="switch" aria-checked="${s.is_active}" aria-label="सेवा चालू/बंद" data-act="svToggle" data-id="${s.id}" data-on="${s.is_active ? 0 : 1}"></button></div>
   <div class="acts"><button class="ghost mini" data-act="svEdit" data-id="${s.id}">किंमत / वेळ बदला</button><button class="ghost mini danger" data-act="svDel" data-id="${s.id}">हटवा</button></div></article>`).join("") || EMPTY("अजून सेवा नाहीत."));
 }
+
+/* ---------- barber: payment QR (JPG / PNG / one-page PDF) + UPI id ---------- */
+function paintQR(q) {
+  const el = $("#qrbox"); if (!el) return; barberQR = q;
+  const set = q.has_qr || q.upi_id;
+  el.innerHTML = `<article class="card qrcard"><div class="top"><h3>पेमेंट QR (PhonePe / GPay / Paytm)</h3><span class="chip ${set ? "ok" : "warn"}">${set ? "जोडला आहे" : "जोडलेला नाही"}</span></div>
+  ${q.has_qr ? `<img class="qrprev" src="/api/barber/qr?v=${q.updated}" alt="पेमेंट QR">` : `<p class="sub">तुमचा PhonePe / GPay / Paytm चा QR (JPG, PNG किंवा १ पानी PDF) जोडा. ग्राहक त्यावरून थेट त्यांच्या UPI ॲपमध्ये पैसे देऊ शकतील.</p>`}
+  ${q.upi_id ? `<div class="code">UPI ID: <b>${esc(q.upi_id)}</b>${q.upi_name ? `<br><small>${esc(q.upi_name)}</small>` : ""}</div>` : q.has_qr ? `<p class="hint">QR मधून UPI ID वाचता आला नाही. "UPI ID टाका" दाबून तो स्वतः टाका, म्हणजे ग्राहकाचे UPI ॲप थेट उघडेल.</p>` : ""}
+  <div class="acts three"><button class="gold mini" data-act="qrPick">${ico.qr} ${q.has_qr ? "QR बदला" : "QR जोडा"}</button><button class="ghost mini" data-act="upiEdit">UPI ID ${q.upi_id ? "बदला" : "टाका"}</button>${set ? `<button class="ghost mini danger" data-act="qrDel">हटवा</button>` : ""}</div>
+  <input type="file" id="qrfile" accept="image/jpeg,image/png,application/pdf" hidden></article>`;
+  $("#qrfile").onchange = e => uploadQR(e.target.files[0]);
+}
+const fileB64 = f => new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1]); r.onerror = () => no(new Error("फाईल वाचता आली नाही")); r.readAsDataURL(f); });
+function shrink(f) {  // photos are downsized in the browser so uploads stay small and fast
+  return new Promise((ok, no) => {
+    const img = new Image(), url = URL.createObjectURL(f);
+    img.onload = () => { const k = Math.min(1, 1400 / Math.max(img.width, img.height)), c = document.createElement("canvas"); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k); const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url); ok(c.toDataURL("image/jpeg", .9).split(",")[1]); };
+    img.onerror = () => no(new Error("फोटो वाचता आला नाही, JPG किंवा PNG निवडा"));
+    img.src = url;
+  });
+}
+async function uploadQR(f) {
+  if (!f) return;
+  if (f.size > 15e6 || (f.type === "application/pdf" && f.size > 4e6)) return toast("फाईल खूप मोठी आहे (PDF ४ MB पेक्षा लहान असावी)", true);
+  await run(async () => {
+    const data = f.type === "application/pdf" ? await fileB64(f) : await shrink(f);
+    const r = await api("/barber/qr", "POST", { filename: f.name, data });
+    toast(r.decoded ? "QR जोडला, UPI ID: " + r.upi_id : r.upi_id ? "QR बदलला (UPI ID तोच ठेवला)" : "QR जोडला. UPI ID वाचता आला नाही, तो स्वतः टाका");
+    refresh();
+  });
+}
+
+/* ---------- customer pays by UPI, then tells the barber; barber confirms ---------- */
+const UPI_APPS = [["phonepe://pay", "PhonePe"], ["tez://upi/pay", "Google Pay"], ["paytmmp://pay", "Paytm"]];
+const upiUrl = (scheme, i, amt) => `${scheme}?pa=${encodeURIComponent(i.upi_id)}&pn=${encodeURIComponent(i.upi_name || i.name || "Raj Faded Studio")}&am=${(+amt || 0).toFixed(2)}&cu=INR&tn=${encodeURIComponent("Raj Faded Studio")}`;
+async function custPay(bid, name, due) {
+  const i = await api(`/barbers/${bid}/pay-info`), phone = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+  const d = modal(`<h3>पैसे भरा — ${esc(name)}</h3><p class="sub">बाकी रक्कम: <b>${rs(due)}</b></p>
+  <label>किती रक्कम भरणार (₹)<input id="pamt" type="number" inputmode="numeric" min="1" max="${due}" value="${due}"></label>
+  <div id="upilinks" class="upigrid"></div>
+  ${i.has_qr ? `<p class="hint" style="text-align:center">किंवा दुसऱ्या फोनवरून हा QR स्कॅन करा</p><img class="qrbig" src="/api/barbers/${bid}/qr?v=${i.updated}" alt="पेमेंट QR">` : ""}
+  ${!i.upi_id && !i.has_qr ? `<p class="empty">या न्हाव्याने अजून पेमेंट QR जोडलेला नाही. रोख द्या किंवा त्यांच्याशी बोला.</p>` : ""}
+  <h2 class="sec2">पैसे भरल्यानंतर</h2><p class="sub">UPI ॲपमध्ये पैसे गेल्यावर खाली कळवा. न्हावी तपासून पुष्टी देतील आणि तुम्हाला पावती मिळेल.</p>
+  <label>UTR / व्यवहार क्रमांक (ऐच्छिक)<input id="putr" maxlength="30" autocapitalize="characters" placeholder="उदा. 412345678901"></label><p class="err"></p>
+  <div class="row"><button class="ghost" data-act="close">मागे</button><button class="primary" id="pgo2">मी पैसे दिले</button></div>`);
+  const amt = $("#pamt", d);
+  const paint = () => {
+    const a = Math.max(1, Math.min(due, +amt.value || 0));
+    $("#upilinks", d).innerHTML = i.upi_id ? (phone ? `<a class="gold" href="${upiUrl("upi://pay", i, a)}">${ico.qr} ${rs(a)} UPI ॲपने द्या</a>${UPI_APPS.map(([sc, l]) => `<a class="ghost mini" href="${upiUrl(sc, i, a)}">${l}</a>`).join("")}` : `<p class="hint" style="grid-column:1/-1">UPI ॲप थेट उघडण्यासाठी हे पान मोबाईलवर उघडा किंवा खालील QR स्कॅन करा.</p>`) + `<button type="button" class="ghost mini" style="grid-column:1/-1" data-act="copy" data-v="${esc(i.upi_id)}">UPI ID कॉपी करा: ${esc(i.upi_id)}</button>` : "";
+  };
+  amt.oninput = paint; paint();
+  $("#pgo2", d).onclick = async () => {
+    try { await api("/pay/claim", "POST", { barber_id: +bid, amount: +amt.value || 0, utr: $("#putr", d).value.trim() || null }); d.close(); toast("कळवले! न्हावी तपासून पुष्टी देतील, तुम्हाला सूचना मिळेल"); refresh(); }
+    catch (x) { $(".err", d).textContent = x.message; }
+  };
+}
+const claimCard = c => `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(c.customer)}">${ini(c.customer)}</span><div><h3>${esc(c.customer)}</h3><p class="sub">${esc(c.when)}</p></div></div><b class="amt">${rs(c.amount)}</b></div>
+  <p class="lines">ग्राहकाने UPI ने भरल्याचे कळवले${c.utr ? " — UTR: " + esc(c.utr) : ""}. तुमच्या UPI ॲपमध्ये रक्कम आल्याची खात्री करा.</p>
+  <div class="row"><button class="go" data-act="cconfirm" data-id="${c.id}">${ico.check} मिळाले</button><button class="ghost danger" data-act="creject" data-id="${c.id}">मिळाले नाही</button></div></article>`;
+const claimRow = x => `<article class="card"><div class="top"><div><h3>${esc(x.barber)}</h3><p class="sub">${esc(x.when)}${x.utr ? " — UTR " + esc(x.utr) : ""}</p>${x.status === "confirmed" ? `<p class="sub">पावती क्र. ${esc(x.receipt)}</p>` : ""}</div><div class="chips"><b class="amt">${rs(x.amount)}</b>${x.status === "confirmed" ? `<span class="chip ok">पुष्टी झाली ✓</span>` : x.status === "pending" ? `<span class="chip warn">पडताळणी बाकी</span>` : `<span class="chip off">मिळाले नाही</span>`}</div></div></article>`;
 
 /* ---------- barber: udhari ledger (customer-wise) ---------- */
 let ufilter = "owe";
@@ -380,17 +445,29 @@ async function loadBkSlots(date) {
 
 /* ---------- customer: history ---------- */
 function custHistoryView() {
-  layout(`<h2 class="hi"><span class="gname">माझा इतिहास</span></h2><p class="lead">तुमच्या सर्व भेटी, खर्च आणि बाकी रक्कम येथे दिसते.</p><div id="stats" class="stats"></div>`, `<div id="credits"></div><div id="hist">${SKEL}</div>`, nav(CNAV));
+  layout(`<h2 class="hi"><span class="gname">माझा इतिहास</span></h2><p class="lead">तुमच्या सर्व भेटी, खर्च आणि बाकी रक्कम येथे दिसते.</p><div id="stats" class="stats"></div>`, `<div id="credits"></div><div id="claims"></div><div id="hist">${SKEL}</div>`, nav(CNAV));
   poll(async () => {
-    const d = await api("/my/history"), s = d.summary;
+    const [d, cl] = await Promise.all([api("/my/history"), api("/my/claims")]), s = d.summary;
     stats([[s.done, "पूर्ण भेटी", "", "violet"], [s.spent, "एकूण खर्च", "₹", "sky"], [s.due, "बाकी उधार", "₹", "rose"]]);
-    put($("#credits"), d.credits.map(c => `<article class="card owe"><div class="top"><div><h3>${esc(c.barber)}</h3><p class="sub">यांचे तुमच्याकडे बाकी</p></div><b class="due">${rs(c.due)}</b></div></article>`).join(""));
+    put($("#credits"), d.credits.map(c => `<article class="card owe"><div class="top"><div><h3>${esc(c.barber)}</h3><p class="sub">यांचे तुमच्याकडे बाकी</p></div><b class="due">${rs(c.due)}</b></div>${c.pending ? `<p class="hint">पडताळणी बाकी: ${rs(c.pending)}</p>` : ""}<div class="row"><button class="gold" data-act="payUpi" data-bid="${c.barber_id}" data-name="${esc(c.barber)}" data-due="${c.due - c.pending}" ${c.due - c.pending > 0 ? "" : "disabled"}>${ico.qr} UPI ने पैसे भरा</button></div></article>`).join(""));
+    put($("#claims"), cl.length ? `<h2 class="sec">माझे पेमेंट</h2>${cl.map(claimRow).join("")}` : "");
     put($("#hist"), (d.rows.length ? `<h2 class="sec">भेटी</h2>` : "") + (d.rows.map(a => `<article class="card"><div class="top"><div><h3>${esc(a.barber)}</h3><p class="sub">${esc(a.when)}</p></div>${statusChip(a)}</div><p class="lines">${esc(a.items.join(", "))}</p>${a.status === "cancelled" ? `<p class="sub">कारण: ${esc(a.reason || "तुम्ही रद्द केली")}</p>` : `<div class="meta"><span>${rs(a.total)}</span><span>भरले ${rs(a.paid)}</span>${a.taken ? `<span>लागला ${mins(a.taken)}</span>` : ""}</div>`}</article>`).join("") || EMPTY("अजून कोणतीही भेट नाही.")));
   });
 }
 
 /* ---------- actions ---------- */
 const acts = {
+  qrPick: () => $("#qrfile")?.click(),
+  upiEdit: () => ask("UPI ID", [{ name: "upi_id", label: "UPI ID (उदा. name@ybl)", value: barberQR?.upi_id || "", attrs: 'required autocapitalize="none" maxlength="100"' }, { name: "upi_name", label: "नाव (ऐच्छिक)", value: barberQR?.upi_name || "", attrs: 'maxlength="80"' }], "जतन करा", async v => { await api("/barber/upi", "PUT", { upi_id: v.upi_id, upi_name: v.upi_name || null }); toast("UPI ID जतन केला"); refresh(); }),
+  qrDel: () => { if (confirm("पेमेंट QR व UPI ID हटवायचे का?")) run(async () => { await api("/barber/qr", "DELETE"); refresh(); }); },
+  showqr: () => run(async () => {
+    const q = await api("/barber/qr/info"); if (!q.has_qr) return toast("आधी 'सेवा' पानावर पेमेंट QR जोडा", true);
+    const amt = $("dialog[open]")?._paid || 0;
+    modal(`<h3>पेमेंट QR</h3>${amt ? `<p class="bigamt">${rs(amt)}</p>` : ""}<img class="qrbig" src="/api/barber/qr?v=${q.updated}" alt="पेमेंट QR">${q.upi_id ? `<p class="sub" style="text-align:center">UPI ID: ${esc(q.upi_id)}</p>` : ""}<div class="row"><button class="ghost" data-act="close">बंद करा</button></div>`);
+  }),
+  payUpi: d => run(() => custPay(d.bid, d.name, +d.due)),
+  cconfirm: (d, b) => run(async () => { const r = await api(`/barber/claims/${d.id}/confirm`, "POST", {}); await leave(b); toast("पेमेंट नोंदवले, ग्राहकाला पावती " + r.receipt + " गेली"); refresh(); }),
+  creject: (d, b) => { if (confirm("हे पेमेंट मिळाले नाही असे नोंदवायचे का?")) run(async () => { await api(`/barber/claims/${d.id}/reject`, "POST", {}); await leave(b); toast("ग्राहकाला कळवले"); refresh(); }); },
   eye: (d, b) => { const i = b.parentElement.querySelector("input"), show = i.type === "password"; i.type = show ? "text" : "password"; b.innerHTML = show ? ico.eyeoff : ico.eye; b.setAttribute("aria-label", show ? "पासवर्ड लपवा" : "पासवर्ड दाखवा"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); },
   install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice.catch(() => {}); deferredInstall = null; paintInstall(); },
   logout: () => run(async () => { await api("/logout", "POST"); me = null; stopNotif(); go("/login", true); }),

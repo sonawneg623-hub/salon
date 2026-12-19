@@ -22,6 +22,13 @@ With `DATABASE_URL` empty it uses a local `salon.db` (SQLite). Open http://local
 Tables are created automatically on first start, and row-level security is switched on for all of them so Supabase's public API cannot read your data (the app connects as the table owner, so it is unaffected).
 Free plans: the Render web service sleeps after 15 idle minutes (first visit then takes about a minute), and a free Supabase project can be paused after a period of inactivity.
 
+## Payments (UPI) and login security
+- **Barber payment QR:** on the *सेवा व पेमेंट QR* page the barber uploads a JPG, PNG or one-page PDF of their PhonePe / GPay / Paytm QR. The app stores it, reads the UPI ID from it (or the barber types the ID), and shows it to customers.
+- **Customer pays:** in *इतिहास* the customer taps **UPI ने पैसे भरा** for any udhari: the phone's UPI apps open (PhonePe, Google Pay, Paytm or any app) with the barber's UPI ID and the amount filled in. Customers can also scan the QR from another phone.
+- **Acknowledgement:** a personal QR gives the app no payment status, so the customer taps **मी पैसे दिले** (optionally adding the UTR) and the barber confirms **मिळाले** in the app. Only then is the payment recorded, the udhari reduced, and the customer gets a notification with a receipt number (R00001...). Reusing a UTR is blocked. For fully automatic payment confirmation you would need a payment gateway (PhonePe PG, Razorpay, Cashfree...) with webhooks.
+- **JWT:** logins are JWTs in a secure HttpOnly cookie (7 days). Each user has a token version, so a password reset or deactivation immediately invalidates every older login.
+- Needs `Pillow`, `numpy`, `zxing-cpp`, `pypdfium2` (in `requirements.txt`).
+
 ## Pages (real URLs)
 - `/login`, `/register`, `/register/barber`
 - Admin: `/admin`

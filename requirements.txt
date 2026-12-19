@@ -5,3 +5,7 @@ psycopg2-binary>=2.9
 bcrypt>=4.1
 PyJWT>=2.8
 tzdata
+Pillow>=10.3
+numpy>=1.26
+zxing-cpp>=2.2
+pypdfium2>=4.30
