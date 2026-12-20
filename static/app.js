@@ -27,6 +27,8 @@ const ico = {
   eye: svg('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'),
   eyeoff: svg('<path d="M3 3l18 18"/><path d="M10.6 6.1A10.6 10.6 0 0 1 12 6c6.4 0 10 6 10 6a17 17 0 0 1-3.2 3.9"/><path d="M6.6 6.7C3.9 8.5 2 12 2 12s3.6 6 10 6c1.6 0 3-.4 4.2-1"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>'),
   qr: svg('<path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4z"/><path d="M14 14h3v3h-3zM20 14v6h-6"/>'),
+  lunch: svg('<path d="M5 8h11v5a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5V8z"/><path d="M16 9h2a2 2 0 0 1 0 4h-2"/><path d="M8 3v2M12 3v2"/>'),
+  edit: svg('<path d="M4 20h4L19 9l-4-4L4 16v4z"/>'),
   bell: svg('<path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 20a2 2 0 0 0 4 0"/>'),
 };
 let barberQR = null;
@@ -114,7 +116,7 @@ const F = {
 };
 const mseg = () => `<button type="button" class="${method === "cash" ? "on" : ""}" data-act="method" data-m="cash">रोख</button><button type="button" class="${method === "upi" ? "on" : ""}" data-act="method" data-m="upi">UPI</button>`;
 const dateChips = (dates, sel, act) => `<div class="dates">${dates.map((x, i) => `<button type="button" class="${x === sel ? "on" : ""}" data-act="${act}" data-date="${x}">${dayLbl(x, i)}</button>`).join("")}</div>`;
-const slotGrid = (slots, sel, act) => `<div class="slots">${slots.map((s, i) => { const [p, t] = tparts(s.time); return `<button type="button" style="--i:${i}" class="${s.time === sel ? "pick" : ""}" ${s.free ? "" : "disabled"} data-act="${act}" data-time="${s.time}"><small>${p}</small><b>${t}</b></button>`; }).join("")}</div>`;
+const slotGrid = (slots, sel, act) => `<div class="slots">${slots.map((s, i) => { const [p, t] = tparts(s.time); return `<button type="button" style="--i:${i}" class="${s.time === sel ? "pick" : ""}" ${s.free ? "" : "disabled"} data-act="${act}" data-time="${s.time}"><small>${s.lunch ? "जेवण" : p}</small><b>${t}</b></button>`; }).join("")}</div>`;
 const statusChip = a => a.status === "cancelled" ? `<span class="chip off">रद्द</span>` : a.due === 0 ? `<span class="chip ok">पूर्ण भरले</span>` : `<span class="chip warn">${a.paid ? "अंशतः · " : "उधार · "}बाकी ${rs(a.due)}</span>`;
 
 /* ---------- install as an app (PWA) ---------- */
@@ -144,12 +146,14 @@ async function pollNotif() {
 }
 function startNotif() { nSeen = -1; pollNotif(); nTimer = setInterval(pollNotif, 5000); }
 function stopNotif() { clearInterval(nTimer); nTimer = null; nData = { unread: 0, items: [] }; }
-function bellDialog() {
+function notesHtml() {
   const perm = "Notification" in window && Notification.permission === "default";
-  modal(`<h3>सूचना</h3>${nData.items.map(n => `<div class="note ${n.kind} ${n.read ? "" : "new"}"><b>${esc(n.title)}</b><p>${esc(n.body)}</p><small>${esc(n.when)}</small></div>`).join("") || EMPTY("अजून कोणतीही सूचना नाही.")}
-  ${perm ? `<button class="ghost wide" data-act="perm" style="margin-top:10px">फोनवर सूचना चालू करा</button>` : ""}<div class="row"><button class="ghost" data-act="close">बंद करा</button></div>`);
-  if (nData.unread) api("/notifications/read", "POST").then(() => { nData.unread = 0; paintBell(); }).catch(() => {});
+  return `<h3>सूचना</h3>${nData.items.length ? `<div class="row nrow"><button class="ghost mini" data-act="nReadAll" ${nData.unread ? "" : "disabled"}>सर्व वाचले म्हणून नोंदवा</button><button class="ghost mini danger" data-act="nClear">सर्व साफ करा</button></div>` : ""}
+  ${nData.items.map(n => `<div class="note ${n.kind} ${n.read ? "" : "new"}"><b>${esc(n.title)}</b><p>${esc(n.body)}</p><small>${esc(n.when)}</small><div class="nacts">${n.read ? "" : `<button class="link" data-act="nRead" data-id="${n.id}">वाचले म्हणून नोंदवा</button>`}<button class="link" data-act="nDel" data-id="${n.id}">हटवा</button></div></div>`).join("") || EMPTY("अजून कोणतीही सूचना नाही.")}
+  ${perm ? `<button class="ghost wide" data-act="perm" style="margin-top:10px">फोनवर सूचना चालू करा</button>` : ""}<div class="row"><button class="ghost" data-act="close">बंद करा</button></div>`;
 }
+const bellDialog = () => modal(notesHtml(), "nd");
+async function nRefresh() { await pollNotif(); const d = $("#nd"); if (d) d.innerHTML = notesHtml(); }
 
 /* ---------- login / registration ---------- */
 function authView(mode = "login", role = "customer") {
@@ -208,9 +212,9 @@ function adminView() {
 
 /* ---------- barber: today / customers ---------- */
 function barberView(tab) {
-  layout(`<h2 class="hi">नमस्कार,<br><span class="gname">${esc(me.name)}</span></h2><section id="av"></section><div id="stats" class="stats"></div>`,
+  layout(`<h2 class="hi">नमस्कार,<br><span class="gname">${esc(me.name)}</span></h2><section id="av"></section><div id="lunch"></div><div id="stats" class="stats"></div>`,
     tab === "today" ? `<div id="today">${SKEL}</div>` : `<div class="sechead"><h2 class="sec">माझे ग्राहक</h2><button class="primary" data-act="pAdd" data-base="/barber/customers">${ico.plus} नवीन ग्राहक</button></div><div id="people">${SKEL}</div>`, nav(BNAV));
-  paintAvail();
+  paintAvail(); paintLunch();
   poll(tab === "today" ? loadToday : () => loadPeople("/barber/customers"));
 }
 function paintAvail() {
@@ -225,14 +229,35 @@ setInterval(() => $$(".tmr").forEach(e => { e.textContent = fmtClock(+e.dataset.
 const head = a => `<div class="top"><div class="id"><span class="av" style="${avs(a.customer)}">${ini(a.customer)}</span><div><h3>${esc(a.customer)}</h3><p class="sub">${esc(a.mobile || "")}</p></div></div>`;
 function apptCard(a) {
   byId[a.id] = a;
+  const notYet = a.kind === "slot" && a.can_start === false, lock = running || notYet;
+  const note = notYet ? `ही भेट ${fmtT(a.time)} ची आहे, ${mins(a.starts_in)} नंतर सुरू करता येईल. आधी घ्यायची असल्यास "वेळ बदला" वापरा.` : running ? "आधी सुरू असलेली सेवा पूर्ण करा." : "";
   return `<article class="card">${head(a)}<span class="chip">${a.kind === "queue" ? "रांगेत क्र. " + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}
-  <div class="row three"><button class="go" data-act="start" data-id="${a.id}" ${running ? "disabled" : ""}>स्वीकारा व सुरू करा</button><button class="ghost" data-act="resch" data-id="${a.id}">वेळ बदला</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div>${running ? `<p class="hint" style="margin:8px 2px 0">आधी सुरू असलेली सेवा पूर्ण करा.</p>` : ""}</article>`;
+  ${a.delay >= 5 ? `<p class="delay">अंदाजे सुरू होण्याची वेळ ${fmtT(a.eta)} — सुमारे ${a.delay} मिनिटे उशीर</p>` : ""}
+  ${a.early ? `<div class="offer"><span>तुम्ही मोकळे आहात. ही भेट ${fmtT(a.early.time)} ला आधी घेता येईल.</span><button class="gold mini" data-act="prepone" data-id="${a.id}" data-date="${a.early.date}" data-time="${a.early.time}">आधी घ्या</button></div>` : ""}
+  <div class="row three"><button class="go" data-act="start" data-id="${a.id}" ${lock ? "disabled" : ""}>स्वीकारा व सुरू करा</button><button class="ghost" data-act="resch" data-id="${a.id}">वेळ बदला</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div>${note ? `<p class="hint" style="margin:8px 2px 0">${note}</p>` : ""}</article>`;
 }
 function runCard(a) {
   a._t = Date.now(); byId[a.id] = a;
   return `<article class="card running">${head(a)}<span class="chip ok live">सुरू आहे</span></div><p class="lines">${esc(a.items.join(", "))}</p>
   <div class="timer"><b class="tmr" data-s="${a.elapsed}" data-t="${a._t}">${fmtClock(a.elapsed)}</b><span>लागलेला वेळ (अंदाजे ${mins(a.duration)})</span></div>${metaRow(a)}
   <div class="row"><button class="go" data-act="done" data-id="${a.id}">${ico.check} पूर्ण झाले</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div></article>`;
+}
+function paintLunch() {
+  const el = $("#lunch"); if (!el) return;
+  const set = me.lunch_start && me.lunch_end;
+  el.innerHTML = `<button class="lunchbar" data-act="lunch"><span class="lic">${ico.lunch}</span><span class="lt"><b>जेवणाची वेळ</b><small>${set ? fmtT(me.lunch_start) + " ते " + fmtT(me.lunch_end) + " — या वेळेत स्लॉट दिसणार नाहीत" : "ठरवलेली नाही — ठरवण्यासाठी दाबा"}</small></span><span class="chev">${ico.edit}</span></button>`;
+}
+function lunchDialog() {
+  const d = modal(`<h3>जेवणाची वेळ</h3><p class="sub">या वेळेत ग्राहकांना तुमचे बुकिंग स्लॉट दिसणार नाहीत.</p>
+  <label>सुरू<input id="ls" type="time" value="${me.lunch_start || "13:00"}"></label><label>संपते<input id="le" type="time" value="${me.lunch_end || "14:00"}"></label><p class="err"></p>
+  <div class="row"><button class="ghost" data-act="close">मागे</button><button class="primary" id="lgo">जतन करा</button></div>
+  ${me.lunch_start ? `<button class="link" id="lclr" style="margin-top:14px;color:var(--muted)">जेवणाची वेळ काढून टाका</button>` : ""}`);
+  const save = async body => {
+    try { const r = await api("/barber/lunch", "PUT", body); Object.assign(me, r); d.close(); paintLunch(); toast(body.start ? "जेवणाची वेळ जतन केली" + (r.conflicts ? ` — या वेळेत ${r.conflicts} भेटी आधीच आहेत, त्या स्वतः बदला` : "") : "जेवणाची वेळ काढली"); refresh(); }
+    catch (x) { $(".err", d).textContent = x.message; }
+  };
+  $("#lgo", d).onclick = () => save({ start: $("#ls", d).value, end: $("#le", d).value });
+  $("#lclr", d)?.addEventListener("click", () => save({ start: null, end: null }));
 }
 async function loadToday() {
   const d = await api("/barber/appointments"), s = d.summary;
@@ -278,7 +303,7 @@ async function loadResch(date) {
 function paintResch() {
   const d = $("#rs"); if (!d) return;
   const keep = $("#rwhy", d)?.value || "", st = d.scrollTop, a = rsch.a;
-  d.innerHTML = `<h3>वेळ बदला — ${esc(a.customer)}</h3><p class="sub">लागणारा वेळ: ${mins(a.duration)}</p>${dateChips(rsch.dates, rsch.date, "rdate")}${slotGrid(rsch.slots, rsch.time, "rpick")}
+  d.innerHTML = `<h3>वेळ बदला — ${esc(a.customer)}</h3><p class="sub">लागणारा वेळ: ${mins(a.duration)}</p><p class="hint" style="margin:6px 2px">आधीची वेळ निवडल्यास भेट लवकर होईल आणि जुनी वेळ लगेच मोकळी होईल.</p>${dateChips(rsch.dates, rsch.date, "rdate")}${slotGrid(rsch.slots, rsch.time, "rpick")}
   <label>कारण (ऐच्छिक)<input id="rwhy" maxlength="200" value="${esc(keep)}"></label><p class="err"></p><div class="row"><button class="ghost" data-act="close">मागे</button><button class="primary" data-act="rgo" ${rsch.time ? "" : "disabled"}>वेळ बदला</button></div>`;
   d.scrollTop = st;
 }
@@ -415,8 +440,8 @@ function customerView() {
   });
 }
 const mineCard = a => a.status === "in_progress" ? `<article class="card mine run"><div class="qring">${ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे</p><p class="big">तुमची सेवा सुरू आहे</p><p class="k">${esc(a.items.join(", "))}</p><div class="meta dk"><span>${rs(a.total)}</span><span>अंदाजे ${mins(a.duration)}</span><span>सुरू होऊन <b class="tmr" data-s="${a.elapsed}" data-t="${Date.now()}">${fmtClock(a.elapsed)}</b></span></div></div></article>` : `<article class="card mine"><div class="qring">${a.kind === "queue" ? `<b>${a.pos}</b>` : ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे तुमची भेट</p><p class="big">${a.kind === "queue" ? (a.pos === 1 ? "तुम्ही पुढचे आहात" : "रांगेत तुमचा क्रमांक") : fmtT(a.time) + "<br><span class='k'>" + fmtD(a.date) + "</span>"}</p><p class="k">${esc(a.items.join(", "))}</p>
-  <div class="meta dk"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>अंदाजे प्रतीक्षा ${mins(a.wait)}</span>` : ""}</div><button class="light mini" data-act="cancel" data-id="${a.id}">भेट रद्द करा</button></div></article>`;
-const bcard = (x, has) => `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(x.name)}">${ini(x.name)}<i class="dot ${x.is_available ? "on" : ""}"></i></span><div><h3>${esc(x.name)}</h3><p class="sub">रांगेत ${x.queue} जण</p>${x.wait ? `<p class="sub">अंदाजे प्रतीक्षा ${mins(x.wait)}</p>` : ""}</div></div><span class="chip ${x.is_available ? "ok live" : "off"}">${x.is_available ? "उपलब्ध" : "अनुपलब्ध"}</span></div>
+  <div class="meta dk"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>अंदाजे प्रतीक्षा ${mins(a.wait)}</span>` : ""}${a.delay >= 5 ? `<span>अंदाजे ${fmtT(a.eta)} (${a.delay} मि. उशीर)</span>` : ""}</div><div class="mrow"><button class="light mini" data-act="cancel" data-id="${a.id}">भेट रद्द करा</button>${a.kind === "slot" ? `<button class="light mini" data-act="preq" data-id="${a.id}">लवकर यायचे आहे?</button>` : ""}</div></div></article>`;
+const bcard = (x, has) => `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(x.name)}">${ini(x.name)}<i class="dot ${x.is_available ? "on" : ""}"></i></span><div><h3>${esc(x.name)}</h3><p class="sub">रांगेत ${x.queue} जण</p>${x.wait ? `<p class="sub">अंदाजे प्रतीक्षा ${mins(x.wait)}</p>` : ""}${x.lunch_start ? `<p class="sub">${x.on_lunch ? "सध्या जेवणाची वेळ" : "जेवण"}: ${fmtT(x.lunch_start)} – ${fmtT(x.lunch_end)}</p>` : ""}</div></div><span class="chip ${x.is_available ? "ok live" : "off"}">${x.is_available ? "उपलब्ध" : "अनुपलब्ध"}</span></div>
   <div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${x.is_available && !has && x.services ? "" : "disabled"}>सेवा निवडा व बुक करा</button></div>${x.services ? "" : `<p class="hint">या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.</p>`}</article>`;
 
 async function openBook(d) {
@@ -457,6 +482,13 @@ function custHistoryView() {
 
 /* ---------- actions ---------- */
 const acts = {
+  lunch: lunchDialog,
+  prepone: d => run(async () => { await api(`/appointments/${d.id}/prepone`, "POST", { date: d.date, time: d.time, reason: "लवकर वेळ मिळाली" }); toast("भेट आधी घेतली, जुनी वेळ मोकळी झाली, ग्राहकाला कळवले"); refresh(); }),
+  preq: d => run(async () => { await api(`/appointments/${d.id}/prepone-request`, "POST", {}); toast("न्हाव्याला कळवले. वेळ मोकळी असेल तर ते भेट आधी घेतील"); }),
+  nRead: d => run(async () => { await api(`/notifications/${d.id}/read`, "POST", {}); await nRefresh(); }),
+  nReadAll: () => run(async () => { await api("/notifications/read", "POST", {}); await nRefresh(); }),
+  nDel: d => run(async () => { await api(`/notifications/${d.id}`, "DELETE"); await nRefresh(); }),
+  nClear: () => { if (confirm("सर्व सूचना साफ करायच्या का?")) run(async () => { await api("/notifications", "DELETE"); await nRefresh(); }); },
   qrPick: () => $("#qrfile")?.click(),
   upiEdit: () => ask("UPI ID", [{ name: "upi_id", label: "UPI ID (उदा. name@ybl)", value: barberQR?.upi_id || "", attrs: 'required autocapitalize="none" maxlength="100"' }, { name: "upi_name", label: "नाव (ऐच्छिक)", value: barberQR?.upi_name || "", attrs: 'maxlength="80"' }], "जतन करा", async v => { await api("/barber/upi", "PUT", { upi_id: v.upi_id, upi_name: v.upi_name || null }); toast("UPI ID जतन केला"); refresh(); }),
   qrDel: () => { if (confirm("पेमेंट QR व UPI ID हटवायचे का?")) run(async () => { await api("/barber/qr", "DELETE"); refresh(); }); },

@@ -2,6 +2,7 @@
 import base64, json, math, os, re, secrets
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as dtime
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -26,6 +27,7 @@ SLOT_MIN = int(os.getenv("SLOT_MINUTES", "30"))
 SECRET = os.getenv("SECRET_KEY", "dev-only-change-me")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
 ACTIVE = ("booked", "in_progress")
+START_EARLY = int(os.getenv("START_EARLY_MINUTES", "0"))  # a slot booking cannot be started earlier than this before its time (use "prepone" instead)
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_SERVICES = [("केस कापणे", 30), ("दाढी", 15), ("फॅन्सी दाढी", 30), ("स्पा", 45), ("ब्लीच", 30), ("हेअर कलर", 60)]
 MONTHS = ["", "जाने", "फेब्रु", "मार्च", "एप्रि", "मे", "जून", "जुलै", "ऑग", "सप्टें", "ऑक्टो", "नोव्हें", "डिसें"]
@@ -74,6 +76,8 @@ class User(Base):
     created_by = Column(Integer, ForeignKey("users.id"))
     created_at = Column(DateTime, default=now)
     token_version = Column(Integer, default=0)  # bumped on password set/reset and deactivation: older JWTs stop working
+    lunch_start = Column(String(5))  # barber's daily lunch break (HH:MM); no slots are offered inside it
+    lunch_end = Column(String(5))
 
 
 class Service(Base):  # each barber sets their own services, prices and durations
@@ -103,6 +107,8 @@ class Appointment(Base):
     cancel_reason = Column(String(200))
     started_at = Column(DateTime)  # set when the barber accepts and starts the service
     taken_min = Column(Integer)  # real minutes the service took (started -> completed)
+    delay_notified = Column(Integer, default=0)  # last delay (minutes) the customer was told about
+    prepone_req_at = Column(DateTime)  # when the customer last asked to come earlier
 
 
 class SlotHold(Base):  # one row per occupied slot; the unique key makes double-booking impossible
@@ -163,9 +169,9 @@ class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment
 
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
-                     "started_at": "TIMESTAMP", "taken_min": "INTEGER"},
+                     "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP"},
     "payments": {"note": "VARCHAR(100)"},
-    "users": {"token_version": "INTEGER DEFAULT 0"},
+    "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)"},
 }
 
 
@@ -381,9 +387,23 @@ class ClaimIn(BaseModel):
     utr: Optional[str] = Field(None, max_length=30)
 
 
+def _hm(v):
+    if v is not None and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v):
+        raise ValueError("वेळ HH:MM स्वरूपात असावी")
+    return v
+
+
+HM = Annotated[Optional[str], AfterValidator(_hm)]
+
+
+class LunchIn(BaseModel):
+    start: HM = None
+    end: HM = None
+
+
 def person(u):
     return dict(id=u.id, role=u.role, name=u.name, username=u.username, mobile=u.mobile, is_active=u.is_active,
-                is_available=u.is_available, registered=bool(u.password_hash),
+                is_available=u.is_available, lunch_start=u.lunch_start, lunch_end=u.lunch_end, registered=bool(u.password_hash),
                 code=None if u.password_hash else u.invite_code)
 
 
@@ -523,13 +543,92 @@ def current_remaining(db, barber_id):  # minutes left on the service that is run
     return max(0, (r.duration_min or 0) - elapsed_sec(r) // 60) if r else 0
 
 
+def hhmm(t):
+    h, m = t.split(":")
+    return int(h) * 60 + int(m)
+
+
+def in_lunch(bar, t):  # does the slot starting at t overlap the barber's lunch?
+    if not (bar and bar.lunch_start and bar.lunch_end):
+        return False
+    a = hhmm(t)
+    return a < hhmm(bar.lunch_end) and a + SLOT_MIN > hhmm(bar.lunch_start)
+
+
+def lunch_left(bar):  # minutes of lunch still to go (0 when not at lunch)
+    if not (bar and bar.lunch_start and bar.lunch_end):
+        return 0
+    cur = hhmm(now().strftime("%H:%M"))
+    return max(0, hhmm(bar.lunch_end) - cur) if hhmm(bar.lunch_start) <= cur < hhmm(bar.lunch_end) else 0
+
+
+def slot_dt(a):
+    return datetime.combine(date.fromisoformat(a.slot_date), dtime.fromisoformat(a.slot_time))
+
+
+def barber_etas(db, bar):
+    """Expected start of today's booked slot appointments, given the service running now (a longer service pushes the rest later)."""
+    n, today = now(), now().date()
+    run = db.query(Appointment).filter_by(barber_id=bar.id, status="in_progress").first()
+    cursor = None
+    if run and run.started_at:
+        end = run.started_at + timedelta(minutes=run.duration_min or SLOT_MIN)
+        cursor = end if end > n else n + timedelta(minutes=5)  # still going past its estimate: assume a few more minutes
+    lb = (datetime.combine(today, dtime.fromisoformat(bar.lunch_start)), datetime.combine(today, dtime.fromisoformat(bar.lunch_end))) if bar.lunch_start and bar.lunch_end else None
+    etas = {}
+    for a in sorted(db.query(Appointment).filter_by(barber_id=bar.id, status="booked", kind="slot", slot_date=today.isoformat()), key=lambda x: x.slot_time):
+        eta = max(slot_dt(a), cursor) if cursor else slot_dt(a)
+        if lb and lb[0] <= eta < lb[1]:
+            eta = lb[1]
+        etas[a.id] = eta
+        cursor = eta + timedelta(minutes=a.duration_min or SLOT_MIN)
+    return etas
+
+
+def refresh_delays(db, bar):  # tell customers when their expected time moves by 10+ minutes, and when it is back to normal
+    etas, changed = barber_etas(db, bar), False
+    for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot", Appointment.id.in_(list(etas) or [0])):
+        delay, prev = max(0, int((etas[a.id] - slot_dt(a)).total_seconds() // 60)), a.delay_notified or 0
+        if delay >= 10 and abs(delay - prev) >= 10:
+            notify(db, a.customer_id, "तुमची वेळ थोडी पुढे गेली", f"{bar.name} यांची आधीची सेवा लांबल्याने तुमची अंदाजे वेळ {fmt_slot(a.slot_date, etas[a.id].strftime('%H:%M'))} आहे (सुमारे {delay} मिनिटे उशीर).", "delay")
+            a.delay_notified, changed = delay, True
+        elif delay < 10 and prev >= 10:
+            notify(db, a.customer_id, "तुमची वेळ पूर्ववत", f"आता तुमची भेट ठरलेल्या वेळेला ({fmt_slot(a.slot_date, a.slot_time)}) सुरू होईल.", "delay")
+            a.delay_notified, changed = 0, True
+    if changed:
+        db.commit()
+
+
+def earliest_free(db, bar, a):  # an earlier slot today that is free right now (e.g. after a service finished early)
+    today = now().date().isoformat()
+    held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=bar.id, slot_date=today) if h.appointment_id != a.id}
+    ts, n, cur = slot_times(), max(1, math.ceil((a.duration_min or SLOT_MIN) / SLOT_MIN)), now().strftime("%H:%M")
+    cutoff = hhmm(a.slot_time) - 10
+    for i, t in enumerate(ts):
+        if hhmm(t) > cutoff:
+            break
+        s = ts[i:i + n]
+        if t > cur and len(s) == n and not any(x in held for x in s) and not any(in_lunch(bar, x) for x in s):
+            return t
+    return None
+
+
+def slot_item(db, bar, a, etas, busy):
+    d = appt_out(db, a, customer=True, etas=etas)
+    if not busy and a.slot_date == now().date().isoformat():
+        e = earliest_free(db, bar, a)
+        if e:
+            d["early"] = dict(date=a.slot_date, time=e)
+    return d
+
+
 def queue_info(db, a):  # position in the queue and minutes of work ahead
     ahead = db.query(Appointment).filter(Appointment.barber_id == a.barber_id, Appointment.kind == "queue",
                                          Appointment.status == "booked", Appointment.id < a.id).all()
-    return len(ahead) + 1, current_remaining(db, a.barber_id) + sum(x.duration_min or 0 for x in ahead)
+    return len(ahead) + 1, current_remaining(db, a.barber_id) + lunch_left(db.get(User, a.barber_id)) + sum(x.duration_min or 0 for x in ahead)
 
 
-def appt_out(db, a, customer=False, barber=False):
+def appt_out(db, a, customer=False, barber=False, etas=None):
     total, paid = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0)
     d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[i["name"] for i in items_of(a)], lines=items_of(a),
              total=total, duration=a.duration_min or 0, paid=paid, due=(total - paid) if a.status == "completed" else 0,
@@ -537,6 +636,12 @@ def appt_out(db, a, customer=False, barber=False):
              reason=a.cancel_reason, when=fmt_dt(a.completed_at or a.created_at))
     if a.kind == "queue" and a.status == "booked":
         d["pos"], d["wait"] = queue_info(db, a)
+    if a.kind == "slot" and a.status == "booked" and a.slot_date:
+        st, n = slot_dt(a), now()
+        d["can_start"], d["starts_in"] = n >= st - timedelta(minutes=START_EARLY), max(0, int((st - n).total_seconds() // 60))
+        eta = (etas or {}).get(a.id)
+        if eta:
+            d["eta"], d["delay"] = eta.strftime("%H:%M"), max(0, int((eta - st).total_seconds() // 60))
     if customer:
         c = db.get(User, a.customer_id)
         d.update(customer=c.name if c else "—", mobile=c.mobile if c else None, customer_id=a.customer_id)
@@ -655,6 +760,23 @@ mount_people("/api/admin/barbers", "barber", need("admin"), False)
 mount_people("/api/barber/customers", "customer", need("barber"), True)
 
 
+@app.put("/api/barber/lunch")
+def set_lunch(b: LunchIn, u=Depends(need("barber")), db=Depends(get_db)):
+    if b.start is None and b.end is None:
+        u.lunch_start = u.lunch_end = None
+    else:
+        if not (b.start and b.end):
+            raise HTTPException(400, "जेवणाची सुरू व संपण्याची दोन्ही वेळ द्या")
+        if hhmm(b.end) <= hhmm(b.start):
+            raise HTTPException(400, "संपण्याची वेळ सुरू होण्याच्या वेळेनंतरची असावी")
+        if hhmm(b.end) - hhmm(b.start) > 240:
+            raise HTTPException(400, "जेवणाची वेळ ४ तासांपेक्षा जास्त नको")
+        u.lunch_start, u.lunch_end = b.start, b.end
+    conflicts = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot") if any(in_lunch(u, x) for x in (span(a.slot_time, a.duration_min) or [])))
+    db.commit()
+    return dict(person(u), conflicts=conflicts)
+
+
 @app.patch("/api/barber/availability")
 def availability(b: AvailIn, u=Depends(need("barber")), db=Depends(get_db)):
     u.is_available = b.is_available
@@ -724,7 +846,7 @@ def span(start, minutes):
     return s if len(s) == n else None
 
 
-def check_when(d, t, minutes):
+def check_when(d, t, minutes, bar=None):
     today = now().date()
     try:
         dd = date.fromisoformat(d or "")
@@ -733,6 +855,8 @@ def check_when(d, t, minutes):
     s = span(t or "", minutes)
     if not today <= dd <= today + timedelta(days=6) or not s or (dd == today and t <= now().strftime("%H:%M")):
         raise HTTPException(400, "ही वेळ निवडता येणार नाही")
+    if any(in_lunch(bar, x) for x in s):
+        raise HTTPException(400, "ही वेळ न्हाव्यांच्या जेवणाच्या वेळेत येते, दुसरी वेळ निवडा")
     return dd.isoformat(), s
 
 
@@ -748,12 +872,16 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
     d = date_ or dates[0]
     if d not in dates:
         raise HTTPException(400, "तारीख चुकीची आहे")
+    bar = db.get(User, barber_id)
     held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=barber_id, slot_date=d) if h.appointment_id != exclude}
     cur, ts, n, out = now().strftime("%H:%M"), slot_times(), max(1, math.ceil(duration / SLOT_MIN)), []
+    run = db.query(Appointment).filter_by(barber_id=barber_id, status="in_progress").first() if d == dates[0] else None
+    busy_until = (now() + timedelta(minutes=current_remaining(db, barber_id))).strftime("%H:%M") if run else "00:00"  # a long-running service blocks slots until it ends
     for i, t in enumerate(ts):
         s = ts[i:i + n]
-        out.append(dict(time=t, free=len(s) == n and not any(x in held for x in s) and not (d == dates[0] and t <= cur)))
-    return dict(dates=dates, date=d, slots=out)
+        free = len(s) == n and not any(x in held for x in s) and not any(in_lunch(bar, x) for x in s) and not (d == dates[0] and (t <= cur or t < busy_until))
+        out.append(dict(time=t, free=free, lunch=in_lunch(bar, t)))
+    return dict(dates=dates, date=d, slots=out, lunch=[bar.lunch_start, bar.lunch_end] if bar and bar.lunch_start and bar.lunch_end else None)
 
 
 def hold(db, a, d, s):
@@ -768,9 +896,9 @@ def barbers(u=Depends(need("customer")), db=Depends(get_db)):
     out = []
     for b in db.query(User).filter(User.role == "barber", User.is_active == True, User.password_hash.isnot(None)).order_by(User.name):  # noqa: E712
         q = db.query(Appointment).filter_by(barber_id=b.id, kind="queue", status="booked").all()
-        wait = current_remaining(db, b.id) + sum(x.duration_min or 0 for x in q)
+        wait = current_remaining(db, b.id) + lunch_left(b) + sum(x.duration_min or 0 for x in q)
         n = db.query(Service).filter(Service.barber_id == b.id, Service.is_active == True, Service.price > 0).count()  # noqa: E712
-        out.append(dict(id=b.id, name=b.name, is_available=b.is_available, queue=len(q), wait=wait, services=n))
+        out.append(dict(id=b.id, name=b.name, is_available=b.is_available, queue=len(q), wait=wait, services=n, lunch_start=b.lunch_start, lunch_end=b.lunch_end, on_lunch=lunch_left(b) > 0))
     return out
 
 
@@ -796,7 +924,7 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     a = Appointment(customer_id=u.id, barber_id=bar.id, kind=b.kind, items=json.dumps(items, ensure_ascii=False),
                     total=sum(s.price for s in sv), duration_min=sum(s.duration_min for s in sv))
     if b.kind == "slot":
-        d, s = check_when(b.date, b.time, a.duration_min)
+        d, s = check_when(b.date, b.time, a.duration_min, bar)
     db.add(a)
     db.flush()
     if b.kind == "slot":
@@ -811,7 +939,12 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
 
 @app.get("/api/my/appointments")
 def mine(u=Depends(need("customer")), db=Depends(get_db)):
-    return [appt_out(db, a, barber=True) for a in db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(ACTIVE))]
+    out = []
+    for a in db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(ACTIVE)).all():
+        bar = db.get(User, a.barber_id)
+        refresh_delays(db, bar)
+        out.append(appt_out(db, a, barber=True, etas=barber_etas(db, bar)))
+    return out
 
 
 @app.get("/api/my/history")
@@ -838,8 +971,10 @@ def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
     start = datetime.combine(now().date(), datetime.min.time())
     done = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.completed_at >= start).all()
     collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.amount > 0, Payment.created_at >= start).scalar()
+    refresh_delays(db, u)
+    etas, busy = barber_etas(db, u), bool(run_)
     claims = [claim_out(db, c, customer=True) for c in db.query(PayClaim).filter_by(barber_id=u.id, status="pending").order_by(PayClaim.id)]
-    return dict(claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[appt_out(db, a, customer=True) for a in s],
+    return dict(claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
                 summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)))
 
 
@@ -924,28 +1059,56 @@ def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depen
     if u.role == "barber":
         notify(db, a.customer_id, "तुमची भेट रद्द झाली", f"{u.name} यांनी तुमची भेट रद्द केली. कारण: {reason}", "cancel")
     db.commit()
+    refresh_delays(db, db.get(User, a.barber_id))
     return {"ok": True}
 
 
-@app.post("/api/appointments/{aid}/reschedule")
-def reschedule(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(get_db)):
+def move_booking(db, u, aid, b, early):
     a = own_booking(db, u, aid)
     if a.status != "booked":
         raise HTTPException(400, "सुरू झालेल्या सेवेची वेळ बदलता येत नाही")
-    d, s = check_when(b.date, b.time, a.duration_min)
+    d, s = check_when(b.date, b.time, a.duration_min, u)
+    if early and a.kind == "slot" and datetime.combine(date.fromisoformat(d), dtime.fromisoformat(s[0])) >= slot_dt(a):
+        raise HTTPException(400, "नवीन वेळ सध्याच्या वेळेपेक्षा आधीची असावी")
     old = fmt_slot(a.slot_date, a.slot_time) if a.kind == "slot" else "रांग"
-    release(db, a)
+    release(db, a)  # the old slot is free the moment the booking moves
     db.flush()
-    a.kind = "slot"
+    a.kind, a.delay_notified = "slot", 0
     hold(db, a, d, s)
     reason = (b.reason or "").strip()
-    notify(db, a.customer_id, "भेटीची वेळ बदलली",
-           f"{u.name} यांनी तुमची भेट {old} वरून {fmt_slot(d, s[0])} ला हलवली." + (f" कारण: {reason}" if reason else ""), "reschedule")
+    if early:
+        notify(db, a.customer_id, "तुमची भेट लवकर घेतली", f"{u.name} यांनी तुमची भेट {old} वरून {fmt_slot(d, s[0])} ला लवकर घेतली." + (f" कारण: {reason}." if reason else "") + " जमत नसल्यास न्हाव्याशी बोला किंवा भेट रद्द करा.", "reschedule")
+    else:
+        notify(db, a.customer_id, "भेटीची वेळ बदलली", f"{u.name} यांनी तुमची भेट {old} वरून {fmt_slot(d, s[0])} ला हलवली." + (f" कारण: {reason}" if reason else ""), "reschedule")
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "ही वेळ आत्ताच आरक्षित झाली. कृपया दुसरी वेळ निवडा")
+    refresh_delays(db, u)
+    return {"ok": True}
+
+
+@app.post("/api/appointments/{aid}/reschedule")
+def reschedule(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(get_db)):
+    return move_booking(db, u, aid, b, False)
+
+
+@app.post("/api/appointments/{aid}/prepone")  # bring a booking forward; its old slot is freed immediately
+def prepone(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(get_db)):
+    return move_booking(db, u, aid, b, True)
+
+
+@app.post("/api/appointments/{aid}/prepone-request")  # customer: "I can come earlier"
+def prepone_request(aid: int, u=Depends(need("customer")), db=Depends(get_db)):
+    a = own_booking(db, u, aid)
+    if a.customer_id != u.id or a.status != "booked" or a.kind != "slot":
+        raise HTTPException(400, "ही विनंती फक्त ठरलेल्या वेळेच्या भेटीसाठी आहे")
+    if a.prepone_req_at and now() - a.prepone_req_at < timedelta(minutes=10):
+        raise HTTPException(400, "विनंती आधीच पाठवली आहे, थोडा वेळ थांबा")
+    a.prepone_req_at = now()
+    notify(db, a.barber_id, "लवकर येण्याची विनंती", f"{u.name} यांना भेट ({fmt_slot(a.slot_date, a.slot_time)}) लवकर हवी आहे. वेळ मोकळी असल्यास 'आधी घ्या' दाबा.", "prepone")
+    db.commit()
     return {"ok": True}
 
 
@@ -956,9 +1119,12 @@ def start(aid: int, u=Depends(need("barber")), db=Depends(get_db)):
         raise HTTPException(400, "ही भेट आधीच सुरू झाली आहे")
     if db.query(Appointment).filter_by(barber_id=u.id, status="in_progress").first():
         raise HTTPException(400, "आधी सुरू असलेली सेवा पूर्ण करा")
+    if a.kind == "slot" and now() < slot_dt(a) - timedelta(minutes=START_EARLY):
+        raise HTTPException(400, f"ही भेट {fmt_slot(a.slot_date, a.slot_time)} ची आहे. आधी सुरू करायची असल्यास प्रथम 'आधी घ्या' / 'वेळ बदला' ने आधीची वेळ द्या.")
     a.status, a.started_at = "in_progress", now()
     notify(db, a.customer_id, "तुमची सेवा सुरू झाली", f"{u.name} यांनी तुमची भेट स्वीकारली आणि सेवा सुरू केली.", "start")
     db.commit()
+    refresh_delays(db, u)
     return {"ok": True}
 
 
@@ -978,6 +1144,7 @@ def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_
     due = total - b.paid
     notify(db, a.customer_id, "सेवा पूर्ण झाली", f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + (f". लागलेला वेळ {a.taken_min} मिनिटे" if a.taken_min else "") + ". धन्यवाद!", "done")
     db.commit()
+    refresh_delays(db, u)
     return {"ok": True}
 
 
@@ -1186,6 +1353,27 @@ def claim_reject(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
 def notifications(u=Depends(current_user), db=Depends(get_db)):
     rows = db.query(Notification).filter_by(user_id=u.id).order_by(Notification.id.desc()).limit(30).all()
     return dict(unread=sum(1 for n in rows if not n.read), items=[dict(id=n.id, title=n.title, body=n.body, kind=n.kind, read=n.read, when=fmt_dt(n.created_at)) for n in rows])
+
+
+@app.post("/api/notifications/{nid}/read")
+def read_one(nid: int, u=Depends(current_user), db=Depends(get_db)):
+    db.query(Notification).filter_by(id=nid, user_id=u.id).update({Notification.read: True})
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/notifications/{nid}")
+def delete_one(nid: int, u=Depends(current_user), db=Depends(get_db)):
+    db.query(Notification).filter_by(id=nid, user_id=u.id).delete()
+    db.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/notifications")
+def clear_all(u=Depends(current_user), db=Depends(get_db)):
+    db.query(Notification).filter_by(user_id=u.id).delete()
+    db.commit()
+    return {"ok": True}
 
 
 @app.post("/api/notifications/read")

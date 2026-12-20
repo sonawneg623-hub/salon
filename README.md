@@ -22,6 +22,14 @@ With `DATABASE_URL` empty it uses a local `salon.db` (SQLite). Open http://local
 Tables are created automatically on first start, and row-level security is switched on for all of them so Supabase's public API cannot read your data (the app connects as the table owner, so it is unaffected).
 Free plans: the Render web service sleeps after 15 idle minutes (first visit then takes about a minute), and a free Supabase project can be paused after a period of inactivity.
 
+## Scheduling rules
+- **Lunch:** each barber sets a lunch time on the Today page; no slot (and no visit that would run into it) is offered then, and queue waits include the remaining lunch.
+- **Prepone:** a slot booking cannot be started before its time. The barber brings it forward with "आधी घ्या" (offered automatically when the barber is free and an earlier slot is open) or "वेळ बदला". The old slot is freed immediately and the customer is notified. Customers can send a "लवकर यायचे आहे?" request.
+- **Running late / early:** expected start times of today's later bookings follow the service in progress. A service that overruns pushes them back; customers are notified when their expected time moves by 10+ minutes, and again when it is back to normal. A service that finishes early frees its remaining booked slots at once.
+- **Cancel / reschedule:** a cancelled booking (by barber or customer) frees its slot immediately.
+- **Notifications:** every notification can be marked read or deleted; there are also "mark all read" and "clear all" buttons.
+- `START_EARLY_MINUTES` (default 0) allows starting a slot booking a few minutes early.
+
 ## Payments (UPI) and login security
 - **Barber payment QR:** on the *सेवा व पेमेंट QR* page the barber uploads a JPG, PNG or one-page PDF of their PhonePe / GPay / Paytm QR. The app stores it, reads the UPI ID from it (or the barber types the ID), and shows it to customers.
 - **Customer pays:** in *इतिहास* the customer taps **UPI ने पैसे भरा** for any udhari: the phone's UPI apps open (PhonePe, Google Pay, Paytm or any app) with the barber's UPI ID and the amount filled in. Customers can also scan the QR from another phone.
