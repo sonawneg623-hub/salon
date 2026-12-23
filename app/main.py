@@ -131,10 +131,17 @@ class Service(Base):  # each barber sets their own services, prices and duration
     __tablename__ = "services"
     id = Column(Integer, primary_key=True)
     barber_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
-    name = Column(String(40), nullable=False)
+    name = Column(String(40), nullable=False)  # Marathi
+    name_en = Column(String(40))  # English
     price = Column(Integer, default=0, nullable=False)
     duration_min = Column(Integer, default=30, nullable=False)
     is_active = Column(Boolean, default=False, nullable=False)
+
+
+class Setting(Base):  # small editable settings; "site" holds what the admin shows on the public homepage
+    __tablename__ = "settings"
+    key = Column(String(40), primary_key=True)
+    value = Column(Text, nullable=False)
 
 
 class Appointment(Base):
@@ -223,6 +230,7 @@ ADDED = {  # columns introduced after the first version, so existing databases k
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
                      "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE"},
     "payments": {"note": "VARCHAR(100)"},
+    "services": {"name_en": "VARCHAR(40)"},
     "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
     "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
               "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
@@ -404,12 +412,14 @@ class AvailIn(BaseModel):
 
 class ServiceIn(BaseModel):
     name: SName
+    name_en: SName
     price: int = Field(ge=1, le=100000)
     duration_min: int = Field(ge=5, le=480)
 
 
 class ServiceEdit(BaseModel):
     name: Optional[SName] = None
+    name_en: Optional[SName] = None
     price: Optional[int] = Field(None, ge=0, le=100000)
     duration_min: Optional[int] = Field(None, ge=5, le=480)
     is_active: Optional[bool] = None
@@ -670,6 +680,10 @@ def release(db, a):
     db.query(SlotHold).filter(SlotHold.appointment_id == a.id).delete(synchronize_session=False)
 
 
+def item_name(i):
+    return L(i["name"], i.get("name_en") or tx(i["name"]))
+
+
 def items_of(a):
     try:
         return json.loads(a.items or "[]")
@@ -793,7 +807,7 @@ def queue_info(db, a):  # position in the queue and minutes of work ahead
 
 def appt_out(db, a, customer=False, barber=False, etas=None):
     total, paid, pending = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0), bool(a.pay_pending)
-    d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[tx(i["name"]) for i in items_of(a)], lines=[dict(i, name=tx(i["name"])) for i in items_of(a)],
+    d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[item_name(i) for i in items_of(a)], lines=[dict(i, name=item_name(i)) for i in items_of(a)],
              total=total, duration=a.duration_min or 0, paid=paid, due=(total - paid) if a.status == "completed" and not pending else 0,
              priority=bool(a.priority), pay_pending=pending,
              taken=a.taken_min, elapsed=elapsed_sec(a) if a.status == "in_progress" else 0,
@@ -819,7 +833,7 @@ def appt_out(db, a, customer=False, barber=False, etas=None):
 def ensure_services(db, barber):
     if db.query(Service).filter_by(barber_id=barber.id).count() == 0:
         for n, m in DEFAULT_SERVICES:  # inactive until the barber sets a price
-            db.add(Service(barber_id=barber.id, name=n, price=0, duration_min=m, is_active=False))
+            db.add(Service(barber_id=barber.id, name=n, name_en=TO_EN.get(n), price=0, duration_min=m, is_active=False))
         db.commit()
 
 
@@ -988,9 +1002,75 @@ def availability(b: AvailIn, u=Depends(need("barber")), db=Depends(get_db)):
     return person(u)
 
 
+# ---------- public homepage content (edited by the admin) ----------
+DEFAULT_SITE = dict(address_mr="नगर संभाजीनगर हायवे,\nअशा भेळ शेजारी, नेवासा फाटा", address_en="Nagar–Sambhajinagar Highway,\nnext to Asha Bhel, Newasa Phata",
+                    map_url="", phones=["9657569152", "9730734614"], services=[dict(mr=n, en=TO_EN[n], show=True) for n, _ in DEFAULT_SERVICES])
+
+
+def _text(v):
+    v = v.strip()
+    if not 3 <= len(v) <= 250:
+        raise ValueError(L("पत्ता ३ ते २५० अक्षरांचा असावा", "The address must be 3 to 250 characters"))
+    return v
+
+
+def _map(v):
+    v = v.strip()
+    if v and not re.fullmatch(r"https://[^\s\"'<>]{4,300}", v):
+        raise ValueError(L("नकाशाची लिंक https:// ने सुरू व्हावी", "The map link must start with https://"))
+    return v
+
+
+class SiteService(BaseModel):
+    mr: SName
+    en: SName
+    show: bool = True
+
+
+class SiteIn(BaseModel):
+    address_mr: Annotated[str, AfterValidator(_text)]
+    address_en: Annotated[str, AfterValidator(_text)]
+    map_url: Annotated[str, AfterValidator(_map)] = ""
+    phones: list[Mobile] = Field(min_length=1, max_length=4)
+    services: list[SiteService] = Field(max_length=40)
+
+
+def site_of(db):
+    row = db.get(Setting, "site")
+    return json.loads(row.value) if row else DEFAULT_SITE
+
+
+@app.get("/api/site")  # public: the homepage is shown before login
+def public_site(db=Depends(get_db)):
+    site = site_of(db)
+    return dict(site, services=[x for x in site["services"] if x["show"]])
+
+
+@app.get("/api/admin/site")
+def admin_site(u=Depends(need("admin")), db=Depends(get_db)):
+    site = site_of(db)
+    services, have = list(site["services"]), {x["mr"] for x in site["services"]}
+    for sv in db.query(Service).filter(Service.is_active == True).order_by(Service.id):  # noqa: E712  offer barbers' own services too
+        en = sv.name_en or TO_EN.get(sv.name)
+        if en and sv.name not in have:
+            have.add(sv.name)
+            services.append(dict(mr=sv.name, en=en, show=False))
+    return dict(site, services=services)
+
+
+@app.put("/api/admin/site")
+def save_site(b: SiteIn, u=Depends(need("admin")), db=Depends(get_db)):
+    row = db.get(Setting, "site") or Setting(key="site")
+    row.value = json.dumps(b.model_dump(), ensure_ascii=False)
+    db.add(row)
+    db.commit()
+    return {"ok": True}
+
+
 # ---------- barber services (prices are set by each barber) ----------
 def sv_out(s):
-    return dict(id=s.id, name=tx(s.name), price=s.price, duration_min=s.duration_min, is_active=s.is_active)
+    en = s.name_en or TO_EN.get(s.name, "")
+    return dict(id=s.id, name=L(s.name, en or s.name), name_mr=s.name, name_en=en, price=s.price, duration_min=s.duration_min, is_active=s.is_active)
 
 
 @app.get("/api/barber/services")
@@ -1001,7 +1081,7 @@ def my_services(u=Depends(need("barber")), db=Depends(get_db)):
 
 @app.post("/api/barber/services")
 def add_service(b: ServiceIn, u=Depends(need("barber")), db=Depends(get_db)):
-    s = Service(barber_id=u.id, name=b.name, price=b.price, duration_min=b.duration_min, is_active=True)
+    s = Service(barber_id=u.id, name=b.name, name_en=b.name_en, price=b.price, duration_min=b.duration_min, is_active=True)
     db.add(s)
     db.commit()
     return sv_out(s)
@@ -1017,10 +1097,9 @@ def own_service(db, u, sid):
 @app.patch("/api/barber/services/{sid}")
 def edit_service(sid: int, b: ServiceEdit, u=Depends(need("barber")), db=Depends(get_db)):
     s = own_service(db, u, sid)
-    for k in ("name", "price", "duration_min", "is_active"):
+    for k in ("name", "name_en", "price", "duration_min", "is_active"):
         if getattr(b, k) is not None:
-            if not (k == "name" and b.name == tx(s.name)):  # an unchanged translated name keeps the stored one
-                setattr(s, k, getattr(b, k))
+            setattr(s, k, getattr(b, k))
     if s.is_active and s.price < 1:
         raise HTTPException(400, L("सेवा चालू करण्यापूर्वी किंमत ठरवा", "Set a price before switching the service on"))
     db.commit()
@@ -1378,7 +1457,7 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     sv = db.query(Service).filter(Service.barber_id == bar.id, Service.is_active == True, Service.price > 0, Service.id.in_(ids)).all()  # noqa: E712
     if len(sv) != len(ids):
         raise HTTPException(400, L("निवडलेली सेवा उपलब्ध नाही, कृपया पुन्हा निवडा", "A selected service is not available, please choose again"))
-    items = [dict(id=s.id, name=s.name, price=s.price, duration=s.duration_min) for s in sv]
+    items = [dict(id=s.id, name=s.name, name_en=s.name_en, price=s.price, duration=s.duration_min) for s in sv]
     a = Appointment(customer_id=u.id, barber_id=bar.id, kind=b.kind, items=json.dumps(items, ensure_ascii=False),
                     total=sum(s.price for s in sv), duration_min=sum(s.duration_min for s in sv))
     if b.kind == "slot":

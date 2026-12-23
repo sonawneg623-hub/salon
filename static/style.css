@@ -305,3 +305,14 @@ html[lang=en] .steps li::before{content:counter(s)}
 @media(max-width:480px){header.hdr .brand span{display:none}}
 .htop .ghost{white-space:nowrap}
 @media(max-width:400px){.htop .brand span{font-size:.72rem;letter-spacing:.1em}}
+
+/* admin homepage editor */
+textarea{width:100%;font:inherit;color:var(--ink);background:#0b0b0b;border:1px solid var(--line);border-radius:14px;padding:12px 14px;resize:vertical;margin-top:6px}
+.vcard address{white-space:pre-line}
+#site .card h3{margin-top:0}
+.srow{display:flex;gap:8px;align-items:center;margin:10px 0}
+.srow input:not([type=checkbox]){flex:1;min-width:0;margin:0}
+.sshow{width:22px;height:22px;flex:none;accent-color:var(--gold)}
+.ssv{flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.ssv .smr,.ssv .sen{flex:1 1 calc(100% - 34px)}.ssv .sen{margin-left:30px}.ssv button{margin-left:auto}
+a.ghost.wide{display:flex;width:100%}

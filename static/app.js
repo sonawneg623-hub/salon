@@ -99,7 +99,7 @@ function route() {
     if (me.role === "customer") run(async () => { const r = await api("/join/" + pending, "POST", {}); toast(r.barber + L(" तुमच्या न्हाव्यांमध्ये जोडले", " added to your barbers")); refresh(); });
   }
   const V = {
-    admin: { "/admin": adminView },
+    admin: { "/admin": adminView, "/admin/site": siteView },
     barber: { "/barber": () => barberView("today"), "/barber/customers": () => barberView("cust"), "/barber/services": servicesView, "/barber/udhari": udhariView, "/barber/history": historyView },
     customer: { "/customer": customerView, "/customer/history": custHistoryView },
   }[me.role];
@@ -125,7 +125,8 @@ const F = {
   name: v => ({ name: "name", label: L("नाव", "Name"), value: v, attrs: "required minlength=2 maxlength=80" }),
   user: v => ({ name: "username", label: L("वापरकर्ता नाव (लॉगिनसाठी)", "Username (for login)"), value: v, attrs: 'required pattern="[a-zA-Z0-9_.]{3,30}" autocapitalize="none"' }),
   mobile: v => ({ name: "mobile", label: L("मोबाईल नंबर", "Mobile number"), value: v, attrs: 'required type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}"' }),
-  sname: v => ({ name: "name", label: L("सेवेचे नाव", "Service name"), value: v, attrs: "required minlength=2 maxlength=40" }),
+  sname: v => ({ name: "name", label: L("सेवेचे नाव (मराठीत)", "Service name (Marathi)"), value: v, attrs: 'required minlength=2 maxlength=40 lang="mr"' }),
+  sen: v => ({ name: "name_en", label: L("सेवेचे नाव (इंग्रजीत)", "Service name (English)"), value: v, attrs: 'required minlength=2 maxlength=40 lang="en"' }),
   price: v => ({ name: "price", label: L("किंमत (₹)", "Price (₹)"), value: v, attrs: "required type=number inputmode=numeric min=1 max=100000" }),
   dur: v => ({ name: "duration_min", label: L("लागणारा वेळ (मिनिटे)", "Time needed (minutes)"), value: v, attrs: "required type=number inputmode=numeric min=5 max=480 step=5" }),
 };
@@ -172,17 +173,19 @@ const bellDialog = () => modal(notesHtml(), "nd");
 async function nRefresh() { await pollNotif(); const d = $("#nd"); if (d) d.innerHTML = notesHtml(); }
 
 /* ---------- public homepage ---------- */
-const SALON = {
-  address: "नगर संभाजीनगर हायवे, अशा भेळ शेजारी, नेवासा फाटा",
-  phones: [[L("९६५७५६९१५२", "9657569152"), "9657569152"], [L("९७३०७३४६१४", "9730734614"), "9730734614"]],
-  services: [L("केस कापणे", "Haircut"), L("दाढी", "Beard"), L("फॅन्सी दाढी", "Fancy beard"), L("स्पा", "Spa"), L("ब्लीच", "Bleach"), L("हेअर कलर", "Hair colour")],
-};
+// used only if the server cannot be reached; the admin edits the real values at /admin/site
+const SITE = { address_mr: "नगर संभाजीनगर हायवे,\nअशा भेळ शेजारी, नेवासा फाटा", address_en: "Nagar–Sambhajinagar Highway,\nnext to Asha Bhel, Newasa Phata", map_url: "", phones: ["9657569152", "9730734614"], services: [] };
+const digits = n => LANG === "en" ? n : n.replace(/\d/g, d => "०१२३४५६७८९"[d]);
 const phoneIco = svg('<path d="M5 4h4l2 5-2.5 1.500a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/>');
 const pinIco = svg('<path d="M12 21s-7-5.800-7-11.500a7 7 0 0 1 14 0C19 15.200 12 21 12 21z"/><circle cx="12" cy="9.500" r="2.500"/>');
-function homeView() {
+async function homeView() {
   clearInterval(timer); delete document.body.dataset.role;
-  const map = "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(SALON.address);
-  const [, first] = SALON.phones[0];
+  let site = SITE;
+  try { site = await api("/site"); try { localStorage.setItem("site", JSON.stringify(site)); } catch {} }
+  catch { try { site = JSON.parse(localStorage.getItem("site")) || SITE; } catch {} }
+  if (me || (location.pathname.replace(/\/+$/, "") || "/") !== "/") return;  // the visitor moved on meanwhile
+  const map = site.map_url || "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(site.address_mr.replace(/\n/g, " "));
+  const first = site.phones[0];
   $("#app").className = "home";
   $("#app").innerHTML = `<div class="pole"></div>
   <header class="htop"><div class="hwrap"><a data-link href="/" class="brand"><img class="emb" src="/static/emblem.webp" alt=""><span>RAJ FADED STUDIO</span></a><div class="hr">${langBtn()}<a data-link href="/login" class="ghost">${L("लॉगिन", "Log in")}</a></div></div></header>
@@ -192,14 +195,14 @@ function homeView() {
     <div class="hcopy"><h1>${L("हेअरकट साठी बुकिंग करा", "Book your haircut")}<br>${L("तेही घरबसल्या&nbsp;!!", "from home&nbsp;!!")}</h1><p>${L("न्हावी निवडा, सेवा निवडा आणि सोयीची वेळ आरक्षित करा. तुमचा क्रमांक फोनवरच पाहा.", "Choose your barber and services, and reserve a time that suits you. See your queue number on your phone.")}</p>
      <div class="hcta"><a data-link href="/login" class="gold">${L("वेळ आरक्षित करा", "Reserve a time")}</a><a class="ghost" href="tel:+91${first}">${phoneIco} ${L("कॉल करा", "Call us")}</a></div></div>
    </section>
-   <section class="hwrap hsec"><h2>${L("आमच्या सेवा", "Our services")}</h2><ul class="board">${SALON.services.map(x => `<li>${x}</li>`).join("")}</ul><p class="hnote">${L("प्रत्येक सेवेचा दर आणि लागणारा वेळ लॉगिन केल्यावर दिसतो.", "Log in to see the price and time of each service.")}</p></section>
+   ${site.services.length ? `<section class="hwrap hsec"><h2>${L("आमच्या सेवा", "Our services")}</h2><ul class="board">${site.services.map(x => `<li>${esc(L(x.mr, x.en))}</li>`).join("")}</ul><p class="hnote">${L("प्रत्येक सेवेचा दर आणि लागणारा वेळ लॉगिन केल्यावर दिसतो.", "Log in to see the price and time of each service.")}</p></section>` : ""}
    <section class="hwrap hsec"><h2>${L("पहिल्यांदा येताय?", "First visit?")}</h2><ol class="steps"><li><b>${L("QR स्कॅन करा", "Scan the QR")}</b><span>${L("सलूनमध्ये लावलेला तुमच्या न्हाव्याचा QR फोनच्या कॅमेऱ्याने स्कॅन करा.", "Scan your barber's QR in the salon with your phone camera.")}</span></li><li><b>${L("नोंदणी करा", "Register")}</b><span>${L("नाव, मोबाईल नंबर आणि पासवर्ड टाका.", "Enter your name, mobile number and password.")}</span></li><li><b>${L("वेळ ठरवा", "Pick a time")}</b><span>${L("रांगेत सामील व्हा किंवा पुढची वेळ आरक्षित करा.", "Join the queue or reserve a later time.")}</span></li></ol></section>
    <section class="hwrap hsec visit" id="visit"><h2>${L("आम्हाला भेट द्या", "Visit us")}</h2>
-    <div class="vgrid"><div class="vcard"><h3>${pinIco} ${L("पत्ता", "Address")}</h3><address>${L("नगर संभाजीनगर हायवे,", "Nagar–Sambhajinagar Highway,")}<br>${L("अशा भेळ शेजारी, नेवासा फाटा", "next to Asha Bhel, Newasa Phata")}</address><a class="ghost" href="${map}" target="_blank" rel="noopener">${L("नकाशावर पाहा", "View on map")}</a></div>
-    <div class="vcard"><h3>${phoneIco} ${L("संपर्क", "Contact")}</h3>${SALON.phones.map(([mr, n]) => `<a class="num" href="tel:+91${n}">${mr}</a>`).join("")}<p class="hnote">${L("कॉल करण्यासाठी नंबरवर दाबा.", "Tap a number to call.")}</p></div></div>
+    <div class="vgrid"><div class="vcard"><h3>${pinIco} ${L("पत्ता", "Address")}</h3><address>${esc(L(site.address_mr, site.address_en))}</address><a class="ghost" href="${esc(map)}" target="_blank" rel="noopener">${L("नकाशावर पाहा", "View on map")}</a></div>
+    <div class="vcard"><h3>${phoneIco} ${L("संपर्क", "Contact")}</h3>${site.phones.map(n => `<a class="num" href="tel:+91${esc(n)}">${digits(esc(n))}</a>`).join("")}<p class="hnote">${L("कॉल करण्यासाठी नंबरवर दाबा.", "Tap a number to call.")}</p></div></div>
    </section>
   </main>
-  <footer class="hfoot hwrap"><p>${APP}${L(", नेवासा फाटा", ", Newasa Phata")}</p><button class="ghost" data-act="install" id="inst2" hidden>${L("ॲप इंस्टॉल करा", "Install app")}</button><p class="hnote" id="ioshint" hidden>${L("iPhone वर: खाली शेअर बटण दाबा, नंतर “Add to Home Screen” निवडा.", "On iPhone: tap the Share button, then choose “Add to Home Screen”.")}</p></footer>`;
+  <footer class="hfoot hwrap"><p>${APP}</p><button class="ghost" data-act="install" id="inst2" hidden>${L("ॲप इंस्टॉल करा", "Install app")}</button><p class="hnote" id="ioshint" hidden>${L("iPhone वर: खाली शेअर बटण दाबा, नंतर “Add to Home Screen” निवडा.", "On iPhone: tap the Share button, then choose “Add to Home Screen”.")}</p></footer>`;
   paintInstall();
 }
 
@@ -298,8 +301,31 @@ async function getJoinQR() {
 /* ---------- admin ---------- */
 function adminView() {
   layout(`<h2 class="hi"><span class="gname">${L("प्रशासक पॅनेल", "Admin panel")}</span></h2><p class="lead">${L("न्हावी जोडा, बदला आणि व्यवस्थापित करा.", "Add, edit and manage barbers.")}</p><div id="stats" class="stats"></div>`,
-    `<div class="sechead"><h2 class="sec">${L("न्हावी", "barber")}</h2><button class="primary" data-act="pAdd" data-base="/admin/barbers">${ico.plus} ${L("नवीन न्हावी", "New barber")}</button></div><div id="people">${SKEL}</div>`);
+    `<a data-link href="/admin/site" class="ghost wide" style="margin-bottom:14px">${ico.edit} ${L("मुख्य पान बदला", "Edit homepage")}</a><div class="sechead"><h2 class="sec">${L("न्हावी", "Barbers")}</h2><button class="primary" data-act="pAdd" data-base="/admin/barbers">${ico.plus} ${L("नवीन न्हावी", "New barber")}</button></div><div id="people">${SKEL}</div>`);
   poll(() => loadPeople("/admin/barbers"));
+}
+
+/* ---------- admin: public homepage content ---------- */
+const sitePhone = n => `<div class="srow"><input class="sphone" type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}" value="${esc(n)}" aria-label="${L("मोबाईल नंबर", "Mobile number")}" required><button type="button" class="ghost mini danger" data-act="siteDel">${L("हटवा", "Delete")}</button></div>`;
+const siteService = x => `<div class="srow ssv"><input type="checkbox" class="sshow" ${x.show ? "checked" : ""} aria-label="${L("मुख्य पानावर दाखवा", "Show on homepage")}"><input class="smr" value="${esc(x.mr)}" placeholder="मराठी नाव" aria-label="${L("सेवेचे मराठी नाव", "Service name in Marathi")}" minlength="2" maxlength="40" required><input class="sen" value="${esc(x.en)}" placeholder="English name" aria-label="${L("सेवेचे इंग्रजी नाव", "Service name in English")}" minlength="2" maxlength="40" required><button type="button" class="ghost mini danger" data-act="siteDel">${L("हटवा", "Delete")}</button></div>`;
+async function siteView() {
+  layout(`<h2 class="hi"><span class="gname">${L("मुख्य पान", "Homepage")}</span></h2><p class="lead">${L("लॉगिन करण्यापूर्वी सर्वांना दिसणारी माहिती.", "What everyone sees before logging in.")}</p>`,
+    `<a data-link href="/admin" class="link">${L("← मागे", "← Back")}</a><form id="site">${SKEL}</form>`);
+  const site = await api("/admin/site").catch(e => (toast(e.message, true), null)), f = $("#site");
+  if (!site || !f) return;
+  f.innerHTML = `<article class="card"><h3>${L("पत्ता", "Address")}</h3>
+    <label>${L("मराठीत", "In Marathi")}<textarea name="address_mr" rows="3" maxlength="250" required>${esc(site.address_mr)}</textarea></label>
+    <label>${L("इंग्रजीत", "In English")}<textarea name="address_en" rows="3" maxlength="250" required>${esc(site.address_en)}</textarea></label>
+    <label>${L("Google Maps लिंक (ऐच्छिक)", "Google Maps link (optional)")}<input name="map_url" type="url" value="${esc(site.map_url)}" placeholder="https://maps.app.goo.gl/…"></label></article>
+    <article class="card"><h3>${L("संपर्क नंबर", "Contact numbers")}</h3><div id="sphones">${site.phones.map(sitePhone).join("")}</div><button type="button" class="ghost mini" data-act="sitePhone">${ico.plus} ${L("नंबर जोडा", "Add number")}</button></article>
+    <article class="card"><h3>${L("सेवा", "Services")}</h3><p class="sub">${L("खूण केलेल्या सेवा मुख्य पानावर दिसतात.", "Ticked services appear on the homepage.")}</p><div id="ssvs">${site.services.map(siteService).join("")}</div><button type="button" class="ghost mini" data-act="siteService">${ico.plus} ${L("सेवा जोडा", "Add service")}</button></article>
+    <p class="err"></p><button class="primary wide">${L("जतन करा", "Save")}</button>`;
+  f.onsubmit = async e => {
+    e.preventDefault();
+    const body = { ...Object.fromEntries(new FormData(f)), phones: $$(".sphone", f).map(i => i.value), services: $$(".ssv", f).map(r => ({ show: $(".sshow", r).checked, mr: $(".smr", r).value, en: $(".sen", r).value })) };
+    try { await api("/admin/site", "PUT", body); $(".err", f).textContent = ""; toast(L("मुख्य पान जतन केले", "Homepage saved")); }
+    catch (x) { $(".err", f).textContent = x.message; }
+  };
 }
 
 /* ---------- barber: today / customers ---------- */
@@ -458,7 +484,7 @@ async function loadServices() {
   paintQR(await api("/barber/qr/info"));
   stats([[svcs.filter(s => s.is_active).length, L("चालू सेवा", "Services on"), "", "emerald"], [svcs.filter(s => !s.is_active).length, L("बंद / किंमत बाकी", "Off / no price"), "", "amber"]]);
   put($("#svcs"), svcs.map((s, i) => `<article style="--c:${PAL[i % 6]}" class="card svcard ${s.is_active ? "" : "dim"}"><div class="top"><div><h3>${esc(s.name)}</h3><div class="meta"><span class="price">${s.price ? rs(s.price) : L("किंमत ठरवा", "Set a price")}</span><span>${mins(s.duration_min)}</span></div></div><button class="sw dark" role="switch" aria-checked="${s.is_active}" aria-label="${L("सेवा चालू/बंद", "Service on/off")}" data-act="svToggle" data-id="${s.id}" data-on="${s.is_active ? 0 : 1}"></button></div>
-  <div class="acts"><button class="ghost mini" data-act="svEdit" data-id="${s.id}">${L("किंमत / वेळ बदला", "Change price / time")}</button><button class="ghost mini danger" data-act="svDel" data-id="${s.id}">${L("हटवा", "Delete")}</button></div></article>`).join("") || EMPTY(L("अजून सेवा नाहीत.", "No services yet.")));
+  <div class="acts"><button class="ghost mini" data-act="svEdit" data-id="${s.id}">${L("बदल करा", "Edit")}</button><button class="ghost mini danger" data-act="svDel" data-id="${s.id}">${L("हटवा", "Delete")}</button></div></article>`).join("") || EMPTY(L("अजून सेवा नाहीत.", "No services yet.")));
 }
 
 /* ---------- barber: payment QR (JPG / PNG / one-page PDF) + UPI id ---------- */
@@ -608,6 +634,9 @@ function custHistoryView() {
 
 /* ---------- actions ---------- */
 const acts = {
+  siteDel: (d, b) => b.closest(".srow").remove(),
+  sitePhone: () => { if ($$(".sphone").length < 4) $("#sphones").insertAdjacentHTML("beforeend", sitePhone("")); },
+  siteService: () => $("#ssvs").insertAdjacentHTML("beforeend", siteService({ mr: "", en: "", show: true })),
   lang: () => { document.cookie = `lang=${L("en", "mr")}; path=/; max-age=31536000; SameSite=Lax`; location.reload(); },
   lunch: lunchDialog,
   prepone: d => run(async () => { await api(`/appointments/${d.id}/prepone`, "POST", { date: d.date, time: d.time, reason: L("लवकर वेळ मिळाली", "An earlier time opened up") }); toast(L("भेट आधी घेतली, जुनी वेळ मोकळी झाली, ग्राहकाला कळवले", "Visit moved earlier, old time freed, customer told")); refresh(); }),
@@ -663,8 +692,8 @@ const acts = {
   custHist: d => run(() => custHist(d.id)),
   pay: d => { $("dialog[open]")?.close(); payDialog(d.id, +d.bal, d.name); },
   range: d => { hrange = d.r; refresh(); },
-  svAdd: () => ask(L("नवीन सेवा", "New service"), [F.sname(""), F.price(""), F.dur(30)], L("जोडा", "Add"), async v => { await api("/barber/services", "POST", { name: v.name, price: +v.price, duration_min: +v.duration_min }); refresh(); }),
-  svEdit: d => { const s = svcs.find(x => x.id == d.id); ask(L("सेवा बदला", "Edit service"), [F.sname(s.name), F.price(s.price || ""), F.dur(s.duration_min)], L("जतन करा", "Save"), async v => { await api(`/barber/services/${d.id}`, "PATCH", { name: v.name, price: +v.price, duration_min: +v.duration_min }); refresh(); }); },
+  svAdd: () => ask(L("नवीन सेवा", "New service"), [F.sname(""), F.sen(""), F.price(""), F.dur(30)], L("जोडा", "Add"), async v => { await api("/barber/services", "POST", { name: v.name, name_en: v.name_en, price: +v.price, duration_min: +v.duration_min }); refresh(); }),
+  svEdit: d => { const s = svcs.find(x => x.id == d.id); ask(L("सेवा बदला", "Edit service"), [F.sname(s.name_mr), F.sen(s.name_en), F.price(s.price || ""), F.dur(s.duration_min)], L("जतन करा", "Save"), async v => { await api(`/barber/services/${d.id}`, "PATCH", { name: v.name, name_en: v.name_en, price: +v.price, duration_min: +v.duration_min }); refresh(); }); },
   svToggle: d => run(async () => { await api(`/barber/services/${d.id}`, "PATCH", { is_active: d.on === "1" }); refresh(); }),
   svDel: d => { if (confirm(L("ही सेवा हटवायची का?", "Delete this service?"))) run(async () => { await api(`/barber/services/${d.id}`, "DELETE"); refresh(); }); },
   book: d => run(() => openBook(d)),
