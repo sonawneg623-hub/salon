@@ -83,6 +83,7 @@ function route() {
     if (join) return authView("register", "customer", join);
     if (p === "/register/barber") return authView("register", "barber");
     if (p === "/register" || p === "/register/customer") return authView("register", "customer");
+    if (p === "/") return homeView();
     if (p !== "/login") history.replaceState(null, "", "/login");
     return authView("login");
   }
@@ -165,6 +166,38 @@ function notesHtml() {
 const bellDialog = () => modal(notesHtml(), "nd");
 async function nRefresh() { await pollNotif(); const d = $("#nd"); if (d) d.innerHTML = notesHtml(); }
 
+/* ---------- public homepage ---------- */
+const SALON = {
+  address: "नगर संभाजीनगर हायवे, अशा भेळ शेजारी, नेवासा फाटा",
+  phones: [["९६५७५६९१५२", "9657569152"], ["९७३०७३४६१४", "9730734614"]],
+  services: ["केस कापणे", "दाढी", "फॅन्सी दाढी", "स्पा", "ब्लीच", "हेअर कलर"],
+};
+const phoneIco = svg('<path d="M5 4h4l2 5-2.5 1.500a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2z"/>');
+const pinIco = svg('<path d="M12 21s-7-5.800-7-11.500a7 7 0 0 1 14 0C19 15.200 12 21 12 21z"/><circle cx="12" cy="9.500" r="2.500"/>');
+function homeView() {
+  clearInterval(timer); delete document.body.dataset.role;
+  const map = "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(SALON.address);
+  const [, first] = SALON.phones[0];
+  $("#app").className = "home";
+  $("#app").innerHTML = `<div class="pole"></div>
+  <header class="htop"><div class="hwrap"><a data-link href="/" class="brand"><img class="emb" src="/static/emblem.webp" alt=""><span>RAJ FADED STUDIO</span></a><a data-link href="/login" class="ghost">लॉगिन</a></div></header>
+  <main>
+   <section class="hhero hwrap">
+    <div class="mirror"><img src="/static/logo-gold.webp" alt="${APP}" width="640" height="516"></div>
+    <div class="hcopy"><h1>हेअरकट साठी बुकिंग करा<br>तेही घरबसल्या&nbsp;!!</h1><p>न्हावी निवडा, सेवा निवडा आणि सोयीची वेळ आरक्षित करा. तुमचा क्रमांक फोनवरच पाहा.</p>
+     <div class="hcta"><a data-link href="/login" class="gold">वेळ आरक्षित करा</a><a class="ghost" href="tel:+91${first}">${phoneIco} कॉल करा</a></div></div>
+   </section>
+   <section class="hwrap hsec"><h2>आमच्या सेवा</h2><ul class="board">${SALON.services.map(x => `<li>${x}</li>`).join("")}</ul><p class="hnote">प्रत्येक सेवेचा दर आणि लागणारा वेळ लॉगिन केल्यावर दिसतो.</p></section>
+   <section class="hwrap hsec"><h2>पहिल्यांदा येताय?</h2><ol class="steps"><li><b>QR स्कॅन करा</b><span>सलूनमध्ये लावलेला तुमच्या न्हाव्याचा QR फोनच्या कॅमेऱ्याने स्कॅन करा.</span></li><li><b>नोंदणी करा</b><span>नाव, मोबाईल नंबर आणि पासवर्ड टाका.</span></li><li><b>वेळ ठरवा</b><span>रांगेत सामील व्हा किंवा पुढची वेळ आरक्षित करा.</span></li></ol></section>
+   <section class="hwrap hsec visit" id="visit"><h2>आम्हाला भेट द्या</h2>
+    <div class="vgrid"><div class="vcard"><h3>${pinIco} पत्ता</h3><address>नगर संभाजीनगर हायवे,<br>अशा भेळ शेजारी, नेवासा फाटा</address><a class="ghost" href="${map}" target="_blank" rel="noopener">नकाशावर पाहा</a></div>
+    <div class="vcard"><h3>${phoneIco} संपर्क</h3>${SALON.phones.map(([mr, n]) => `<a class="num" href="tel:+91${n}">${mr}</a>`).join("")}<p class="hnote">कॉल करण्यासाठी नंबरवर दाबा.</p></div></div>
+   </section>
+  </main>
+  <footer class="hfoot hwrap"><p>${APP}, नेवासा फाटा</p><button class="ghost" data-act="install" id="inst2" hidden>ॲप इंस्टॉल करा</button><p class="hnote" id="ioshint" hidden>iPhone वर: खाली शेअर बटण दाबा, नंतर “Add to Home Screen” निवडा.</p></footer>`;
+  paintInstall();
+}
+
 /* ---------- login / registration ---------- */
 // the scanned barber code survives a reload or a switch to the login tab
 const store = {
@@ -187,7 +220,7 @@ function authView(mode = "login", role = "customer", join = "") {
         : `<p class="empty">नोंदणीसाठी तुमच्या न्हाव्याचा QR फोनच्या कॅमेऱ्याने स्कॅन करा.</p>`;
   const form = !reg || role === "barber" || code;
   $("#app").className = "authwrap";
-  $("#app").innerHTML = `<div class="pole"></div><section class="hero2"><div class="wrap"><h1 class="sr-only">${APP}</h1><div class="herologo"><img src="/static/logo-gold.webp" alt="${APP}" width="640" height="516"><i class="shine"></i></div><p class="lead">रांगेत उभे राहू नका, तुमची वेळ आरक्षित करा.</p></div></section>
+  $("#app").innerHTML = `<div class="pole"></div><section class="hero2"><div class="wrap"><h1 class="sr-only">${APP}</h1><a data-link href="/" class="herologo" aria-label="मुख्य पान"><img src="/static/logo-gold.webp" alt="${APP}" width="640" height="516"><i class="shine"></i></a><p class="lead">हेअरकट साठी बुकिंग करा तेही घरबसल्या&nbsp;!!</p></div></section>
   <div class="sheet"><div class="tabs"><a data-link href="/login" class="${reg ? "" : "on"}">लॉगिन</a><a data-link href="${regHref}" class="${reg ? "on" : ""}">नोंदणी</a></div>
   <form id="af">${fields}<p class="err" id="ae"></p>${form ? `<button class="primary wide">${reg ? "नोंदणी करा" : "लॉगिन करा"}</button>` : ""}</form>
   ${reg ? `<p class="hint" style="text-align:center">${role === "barber" ? `<a data-link href="${regHref}">ग्राहक नोंदणी</a>` : `न्हावी आहात? <a data-link href="/register/barber">येथे नोंदणी करा</a>`}</p>` : ""}

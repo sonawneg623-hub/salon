@@ -38,6 +38,7 @@ Free plans: the Render web service sleeps after 15 idle minutes (first visit the
 - Needs `Pillow`, `numpy`, `zxing-cpp`, `pypdfium2` (in `requirements.txt`).
 
 ## Pages (real URLs)
+- `/` — public homepage (address, phone numbers, services). Edit them in `SALON` and `homeView` in `static/app.js`.
 - `/login`, `/register`, `/register/barber`, `/join/<code>` (from the barber's QR)
 - Admin: `/admin`
 - Barber: `/barber` (today), `/barber/customers`, `/barber/services`, `/barber/udhari`, `/barber/history`
