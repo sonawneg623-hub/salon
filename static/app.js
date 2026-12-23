@@ -269,7 +269,7 @@ function pcard(p, base) {
 }
 function ccard(p, base) {
   const d = `data-base="${base}" data-id="${p.id}"`;
-  const manage = p.shared ? "" : `<button class="ghost mini" data-act="cEdit" ${d}>${L("बदल करा", "Edit")}</button><button class="ghost mini" data-act="cPass" ${d}>${L("नवीन पासवर्ड", "New password")}</button><button class="ghost mini" data-act="pToggle" ${d} data-on="${p.is_active ? 0 : 1}">${p.is_active ? L("निष्क्रिय करा", "Deactivate") : L("सक्रिय करा", "Activate")}</button><button class="ghost mini danger" data-act="pDel" ${d}>${L("हटवा", "Delete")}</button>`;
+  const manage = p.shared ? `<p class="hint">${L("हा ग्राहक इतर न्हाव्यांकडेही आहे. पासवर्ड बदलण्यासाठी प्रशासकाशी संपर्क करा.", "This customer also visits another barber. Ask the admin to reset the password.")}</p>` : `<button class="ghost mini" data-act="cEdit" ${d}>${L("बदल करा", "Edit")}</button><button class="ghost mini" data-act="cPass" ${d}>${L("नवीन पासवर्ड", "New password")}</button><button class="ghost mini" data-act="pToggle" ${d} data-on="${p.is_active ? 0 : 1}">${p.is_active ? L("निष्क्रिय करा", "Deactivate") : L("सक्रिय करा", "Activate")}</button><button class="ghost mini danger" data-act="pDel" ${d}>${L("हटवा", "Delete")}</button>`;
   return `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(p.name)}">${ini(p.name)}</span><div><h3>${esc(p.name)}</h3><p class="sub">${p.mobile ? L("मोबाईल: ", "Mobile: ") + esc(p.mobile) : L("मोबाईल नंबर नाही", "No mobile number")}</p></div></div><div class="chips">${p.is_active ? "" : `<span class="chip off">${L("निष्क्रिय", "Inactive")}</span>`}${p.balance > 0 ? `<span class="chip warn">${L("उधार", "Credit")} ${rs(p.balance)}</span>` : ""}</div></div>
   <div class="meta"><span>${p.visits} ${L("भेटी पूर्ण", "visits done")}</span></div>
   <div class="acts"><button class="ghost mini" data-act="custHist" data-id="${p.id}">${L("इतिहास", "History")}</button><button class="ghost mini" data-act="udhariAdd" data-id="${p.id}" data-name="${esc(p.name)}">${L("उधार जोडा", "Add credit")}</button>${p.balance > 0 ? `<button class="go mini" data-act="pay" data-id="${p.id}" data-bal="${p.balance}" data-name="${esc(p.name)}">${L("रक्कम जमा", "Collect money")}</button>` : ""}${manage}</div></article>`;
@@ -301,7 +301,7 @@ async function getJoinQR() {
 /* ---------- admin ---------- */
 function adminView() {
   layout(`<h2 class="hi"><span class="gname">${L("प्रशासक पॅनेल", "Admin panel")}</span></h2><p class="lead">${L("न्हावी जोडा, बदला आणि व्यवस्थापित करा.", "Add, edit and manage barbers.")}</p><div id="stats" class="stats"></div>`,
-    `<a data-link href="/admin/site" class="ghost wide" style="margin-bottom:14px">${ico.edit} ${L("मुख्य पान बदला", "Edit homepage")}</a><div class="sechead"><h2 class="sec">${L("न्हावी", "Barbers")}</h2><button class="primary" data-act="pAdd" data-base="/admin/barbers">${ico.plus} ${L("नवीन न्हावी", "New barber")}</button></div><div id="people">${SKEL}</div>`);
+    `<a data-link href="/admin/site" class="ghost wide" style="margin-bottom:14px">${ico.edit} ${L("मुख्य पान बदला", "Edit homepage")}</a><button class="ghost wide" data-act="aReset" style="margin-bottom:14px">${L("ग्राहकाचा पासवर्ड बदला", "Reset a customer password")}</button><div class="sechead"><h2 class="sec">${L("न्हावी", "Barbers")}</h2><button class="primary" data-act="pAdd" data-base="/admin/barbers">${ico.plus} ${L("नवीन न्हावी", "New barber")}</button></div><div id="people">${SKEL}</div>`);
   poll(() => loadPeople("/admin/barbers"));
 }
 
@@ -359,7 +359,7 @@ function apptCard(a) {
   byId[a.id] = a;
   const notYet = a.kind === "slot" && a.can_start === false, lock = running || notYet || !me.shop_open;
   const note = !me.shop_open ? L("सेवा सुरू करण्यासाठी आधी दुकान उघडा.", "Open the shop before starting a service.") : notYet ? L(`ही भेट ${fmtT(a.time)} ची आहे, ${mins(a.starts_in)} नंतर सुरू करता येईल. आधी घ्यायची असल्यास "वेळ बदला" वापरा.`, `This visit is at ${fmtT(a.time)}; you can start it in ${mins(a.starts_in)}. To take it earlier, use "Reschedule".`) : running ? L("आधी सुरू असलेली सेवा पूर्ण करा.", "Finish the service in progress first.") : "";
-  return `<article class="card">${head(a)}<span class="chip">${a.kind === "queue" ? L("रांगेत क्र. ", "Queue no. ") + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}${prio(a)}
+  return `<article class="card">${head(a)}<span class="chip">${a.kind === "queue" ? L("रांगेत क्र. ", "Queue no. ") + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}${prio(a)}${a.kind === "queue" && a.wait ? `<p class="sub">${L("आरक्षित वेळा धरून अंदाजे प्रतीक्षा", "Expected wait, allowing for reserved times")}: ${mins(a.wait)}</p>` : ""}
   ${a.delay >= 5 ? `<p class="delay">${L("अंदाजे सुरू होण्याची वेळ", "Expected start time")} ${fmtT(a.eta)} ${L("— सुमारे", "— about")} ${a.delay} ${L("मिनिटे उशीर", "min late")}</p>` : ""}
   ${a.early ? `<div class="offer"><span>${L("तुम्ही मोकळे आहात. ही भेट", "You are free. This visit can move to")} ${fmtT(a.early.time)} ${L("ला आधी घेता येईल.", "instead.")}</span><button class="gold mini" data-act="prepone" data-id="${a.id}" data-date="${a.early.date}" data-time="${a.early.time}">${L("आधी घ्या", "Take earlier")}</button></div>` : ""}
   <div class="row three"><button class="go" data-act="start" data-id="${a.id}" ${lock ? "disabled" : ""}>${L("स्वीकारा व सुरू करा", "Accept & start")}</button><button class="ghost" data-act="resch" data-id="${a.id}">${L("वेळ बदला", "Change time")}</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">${L("रद्द करा", "Cancel")}</button></div>${note ? `<p class="hint" style="margin:8px 2px 0">${note}</p>` : ""}</article>`;
@@ -401,7 +401,7 @@ async function loadToday() {
 
 function unbilledCard(a) {
   byId[a.id] = a;
-  return `<article class="card">${head(a)}<span class="chip warn">${L("पेमेंट बाकी", "Payment pending")}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}<p class="sub">${L("दुकान बंद होताना आपोआप पूर्ण झाले (", "Completed automatically when the shop closed (")}${esc(a.when)}).</p><div class="row"><button class="go" data-act="done" data-id="${a.id}">${L("पेमेंट नोंदवा", "Record payment")}</button></div></article>`;
+  return `<article class="card">${head(a)}<span class="chip warn">${L("पेमेंट बाकी", "Payment pending")}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}<p class="sub">${L("दुकान बंद होताना आपोआप पूर्ण झाले (", "Completed automatically when the shop closed (")}${esc(a.when)}).</p><div class="row"><button class="go" data-act="done" data-id="${a.id}">${L("पेमेंट नोंदवा", "Record payment")}</button><button class="ghost danger" data-act="voidv" data-id="${a.id}">${L("सेवा झाली नाही", "Service did not happen")}</button></div></article>`;
 }
 async function shopCall(path, msg) {
   const r = await api("/barber/shop/" + path, "POST", {});
@@ -440,11 +440,11 @@ function billDialog(a) {
   inp.oninput = d._upd; d._upd();
   $("#bgo", d).onclick = async () => { try { await api(`/appointments/${a.id}/complete`, "POST", { paid: d._paid, method }); d.close(); toast(L("पूर्ण झाले, वेळ व बिल नोंदवले", "Done; time and bill recorded")); refresh(); } catch (x) { $(".err", d).textContent = x.message; } };
 }
-function cancelDialog(a) {
+function cancelDialog(a, path = "cancel") {
   const chips = [L("न्हावी उपलब्ध नाहीत", "Barber not available"), L("काही अडचण आली", "Something came up"), L("वेळ जुळत नाही", "Time does not work"), L("दुकान बंद आहे", "Shop is closed")];
   const d = modal(`<h3>${L("भेट रद्द करा", "Cancel booking")}</h3><p class="sub">${L(`${esc(a.customer)} यांना कारणासह सूचना जाईल.`, `${esc(a.customer)} will be notified with the reason.`)}</p><div class="chipsrow">${chips.map(c => `<button type="button" class="ghost mini" data-act="reason" data-v="${c}">${c}</button>`).join("")}</div><label>${L("कारण", "Reason")}<input id="why" maxlength="200" placeholder="${L("कारण लिहा", "Write a reason")}"></label><p class="err"></p>
   <div class="row"><button class="ghost" data-act="close">${L("मागे", "Back")}</button><button class="primary" id="cgo">${L("भेट रद्द करा", "Cancel booking")}</button></div>`);
-  $("#cgo", d).onclick = async () => { try { await api(`/appointments/${a.id}/cancel`, "POST", { reason: $("#why", d).value }); d.close(); toast(L("भेट रद्द केली, ग्राहकाला सूचना गेली", "Booking cancelled; customer notified")); refresh(); } catch (x) { $(".err", d).textContent = x.message; } };
+  $("#cgo", d).onclick = async () => { try { await api(`/appointments/${a.id}/${path}`, "POST", { reason: $("#why", d).value }); d.close(); toast(L("भेट रद्द केली, ग्राहकाला सूचना गेली", "Booking cancelled; customer notified")); refresh(); } catch (x) { $(".err", d).textContent = x.message; } };
 }
 async function loadResch(date) {
   const r = await api(`/slots?duration=${rsch.a.duration || 30}&exclude=${rsch.a.id}${date ? "&date=" + date : ""}`);
@@ -682,6 +682,8 @@ const acts = {
   ufilter: d => { ufilter = d.f; refresh(); },
   udhariAdd: d => ask(`${L("उधार नोंदवा —", "Record credit —")} ${esc(d.name)}`, [{ name: "amount", label: L("उधार रक्कम (₹)", "Credit amount (₹)"), value: "", attrs: "required type=number inputmode=numeric min=1 max=1000000" }, { name: "note", label: L("कारण / टीप (ऐच्छिक)", "Reason / note (optional)"), value: "", attrs: 'maxlength="100"' }], L("नोंदवा", "Record"), async v => { await api(`/barber/customers/${d.id}/udhari`, "POST", { amount: +v.amount, note: v.note || null }); toast(L("उधार नोंदवले", "Credit recorded")); refresh(); }),
   bcancel: d => cancelDialog(byId[d.id]),
+  voidv: d => cancelDialog(byId[d.id], "void"),
+  aReset: () => ask(L("ग्राहकाचा पासवर्ड बदला", "Reset a customer password"), [F.mobile(""), { name: "password", label: L("नवीन पासवर्ड", "New password"), value: "", attrs: 'required type="password" minlength="6" maxlength="64" autocomplete="new-password"' }], L("जतन करा", "Save"), async v => { const r = await api("/admin/customers/password", "POST", v); toast(L(`${r.name} यांचा पासवर्ड बदलला`, `Password changed for ${r.name}`)); }),
   reason: d => { const i = $("dialog[open] #why"); if (i) { i.value = d.v; i.focus(); } },
   method: d => { method = d.m; const s = $("dialog[open] #mseg"); if (s) s.innerHTML = mseg(); },
   cancel: (d, b) => { if (confirm(L("ही भेट रद्द करायची का?", "Cancel this booking?"))) run(async () => { await api(`/appointments/${d.id}/cancel`, "POST", {}); await leave(b); refresh(); }); },

@@ -58,6 +58,9 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - The shop closes by itself at closing time. A service in progress is marked completed; the barber then records the money under **पेमेंट नोंदवा** (nothing is added to udhari before that).
 - While the running service (plus anything already booked) leaves no room before closing, the barber shows as unavailable for today.
 - **Expiry:** a time booking that is not accepted within 15 minutes of its time expires; the slot is freed, both sides are notified and the customer can book again. The 15 minutes do not run while the barber is serving someone else or at lunch. If the shop is closed, the booking gets first priority instead.
+- The queue and reserved times share one timeline: queue waits skip over reservations and lunch, and a time already needed by the queue cannot be reserved by a customer.
+- After 8 wrong passwords a login is locked for 15 minutes. The admin can reset any customer's password. A customer who owes money cannot be deleted.
+- A service completed automatically at closing can be marked **सेवा झाली नाही** (no bill).
 - The queue is open only while the shop is open. Time slots can be reserved in advance.
 - **First priority:** a booking the shop could not serve is kept. At the next opening it gets the earliest time; other bookings move only if they collide, and everyone affected is notified. A booking up to 10 minutes past its time does not count as missed.
 - On a sleeping free Render service, closing is applied (with the correct closing time) on the next request.
