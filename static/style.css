@@ -249,3 +249,10 @@ a.ghost{color:var(--ink)}a.mini{min-height:38px;padding:0 13px;font-size:.88rem;
 .nacts{display:flex;gap:16px;margin-top:6px}.nacts .link{font-size:.85rem;color:var(--gold)}
 .nrow{margin:0 0 6px}
 .note.delay,.note.prepone{border-color:var(--gold)}
+
+/* shop open / close card */
+.avail[hidden]{display:none}
+.card.shop{margin-top:16px}.card.shop.on{border-color:var(--gold)}
+.row>a{flex:1}
+.sheet .hint a{color:var(--gold)}
+.card.shop .row{flex-wrap:wrap}.card.shop .row>button{flex:1 1 40%;white-space:nowrap}

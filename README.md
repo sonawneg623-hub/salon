@@ -38,7 +38,7 @@ Free plans: the Render web service sleeps after 15 idle minutes (first visit the
 - Needs `Pillow`, `numpy`, `zxing-cpp`, `pypdfium2` (in `requirements.txt`).
 
 ## Pages (real URLs)
-- `/login`, `/register`, `/register/barber`
+- `/login`, `/register`, `/register/barber`, `/join/<code>` (from the barber's QR)
 - Admin: `/admin`
 - Barber: `/barber` (today), `/barber/customers`, `/barber/services`, `/barber/udhari`, `/barber/history`
 - Customer: `/customer`, `/customer/history`
@@ -46,14 +46,26 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 
 ## Flows
 - Admin adds barber (name + username) -> 8-character code -> barber registers with username + code + password.
-- Barber adds customer the same way -> customer registers with username + code + **10-digit mobile** + password (one mobile = one customer).
+- **Customer registration:** every barber has one permanent QR (*आज* page button, or top of *ग्राहक*). The customer scans it and enters **name, mobile number, password**; they are linked to that barber. They log in with mobile + password. A mobile number can have only one account; scanning another barber's QR while logged in (or logging in after scanning) adds that barber.
+- Customers see and book only the barbers whose QR they scanned. Customers who existed before this change stay linked to their barbers and log in with their mobile number.
+- A forgotten password is reset by the barber (*ग्राहक* > नवीन पासवर्ड). Customers shared by two barbers cannot be edited, reset or deleted by either one.
+- The QR link uses `RENDER_EXTERNAL_URL` (set by Render) or `PUBLIC_URL` if you add a custom domain.
+
+## Shop open / close
+- Barber sets daily opening and closing times, and taps **दुकान उघडा** each day. **आज सुट्टी** / **दुकान बंद करा** close it by hand.
+- The shop closes by itself at closing time. A service in progress is marked completed; the barber then records the money under **पेमेंट नोंदवा** (nothing is added to udhari before that).
+- While the running service (plus anything already booked) leaves no room before closing, the barber shows as unavailable for today.
+- The queue is open only while the shop is open. Time slots can be reserved in advance.
+- **First priority:** a booking the shop could not serve is kept. At the next opening it gets the earliest time; other bookings move only if they collide, and everyone affected is notified. A booking up to 10 minutes past its time does not count as missed.
+- On a sleeping free Render service, closing is applied (with the correct closing time) on the next request.
+
 - **Services:** each barber sets price and time per service (haircut, shave, fancy shave, spa, bleach, hair colour are pre-created; add more). Only services switched on with a price are shown to customers.
 - **Booking:** customer picks one or more services (total price and time are shown), then joins the queue or picks a slot. A booking blocks as many consecutive slots as its services need; double-booking is blocked by the database.
 - **Barber actions:** complete (bill: amount received, cash/UPI; the rest becomes *credit/udhaar*), reschedule, or cancel (a reason is required).
 - **Notifications:** the customer gets a bell notification for cancel (with reason), reschedule (old and new time), bill, and credit payments. With permission, the phone also shows a notification while the app is open or installed. True push while the app is fully closed needs Web Push (VAPID keys), which is not included.
 - **Tracking:** barber history (today / 7 days / all) shows completed count, billed, received and outstanding credit; each customer has a history and a "collect payment" action; customers see their own history and what they owe.
 - Existing databases are upgraded automatically on startup (new columns/tables are added).
-- Salon hours/slot length: `OPEN_AT`, `CLOSE_AT`, `SLOT_MINUTES` (IST). Studio name: `APP` in `static/app.js` and `static/manifest.json`; logo and icons live in `static/` (`logo-gold.webp`, `emblem.webp`, `icon-*.png`).
+- Default shop hours/slot length: `OPEN_AT`, `CLOSE_AT`, `SLOT_MINUTES` (IST); each barber can change their own hours. Studio name: `APP` in `static/app.js` and `static/manifest.json`; logo and icons live in `static/` (`logo-gold.webp`, `emblem.webp`, `icon-*.png`).
 
 ## Themes
 `static/style.css` is the black-and-gold luxury theme. The earlier multicolour theme is kept as `static/themes/multicolor.css`: to use it, copy that file over `static/style.css` (the page markup is the same) and bump the `?v=` number in `static/index.html`.

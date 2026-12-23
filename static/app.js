@@ -10,7 +10,7 @@ const PAL = ["#7C6BFF", "#22D3EE", "#34D399", "#FBBF24", "#FB5C86", "#38BDF8"];
 const GR = [["#7C6BFF", "#22D3EE"], ["#10B981", "#22D3EE"], ["#FBBF24", "#FB5C86"], ["#FB5C86", "#8B5CF6"], ["#38BDF8", "#6366F1"], ["#F472B6", "#FB923C"]];
 const hash = x => [...String(x || "")].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
 const avs = n => { const [a, b] = GR[hash(n) % GR.length]; return `--a:${a};--b:${b}`; };
-const NOUN = { "/admin/barbers": "न्हावी", "/barber/customers": "ग्राहक" };
+const NOUN = { "/admin/barbers": "न्हावी" };
 const SKEL = '<div class="card skel"></div><div class="card skel"></div>';
 const EMPTY = t => `<p class="empty">${t}</p>`;
 const reduced = matchMedia("(prefers-reduced-motion:reduce)").matches;
@@ -31,7 +31,7 @@ const ico = {
   edit: svg('<path d="M4 20h4L19 9l-4-4L4 16v4z"/>'),
   bell: svg('<path d="M6 9a6 6 0 0 1 12 0c0 6 2 7 2 7H4s2-1 2-7"/><path d="M10 20a2 2 0 0 0 4 0"/>'),
 };
-let barberQR = null;
+let barberQR = null, shops = [];
 let me = null, timer = null, reload = async () => {}, people = [], bk = null, rsch = null, svcs = [], byId = {};
 let method = "cash", hrange = "today", nSeen = -1, nTimer = null, nData = { unread: 0, items: [] };
 
@@ -77,13 +77,21 @@ function go(path, replace) { history[replace ? "replaceState" : "pushState"](nul
 function route() {
   clearInterval(timer); $$("dialog").forEach(d => d.close());
   const p = location.pathname.replace(/\/+$/, "") || "/";
+  const join = p.match(/^\/join\/([A-Za-z0-9]{6,16})$/)?.[1];
+  if (join) store.set(join);
   if (!me) {
+    if (join) return authView("register", "customer", join);
     if (p === "/register/barber") return authView("register", "barber");
     if (p === "/register" || p === "/register/customer") return authView("register", "customer");
     if (p !== "/login") history.replaceState(null, "", "/login");
     return authView("login");
   }
   if (me.role !== "admin" && !nTimer) startNotif();
+  const pending = store.get();
+  if (pending) {  // scanned a barber's QR while already having an account
+    store.set("");
+    if (me.role === "customer") run(async () => { const r = await api("/join/" + pending, "POST", {}); toast(r.barber + " तुमच्या न्हाव्यांमध्ये जोडले"); refresh(); });
+  }
   const V = {
     admin: { "/admin": adminView },
     barber: { "/barber": () => barberView("today"), "/barber/customers": () => barberView("cust"), "/barber/services": servicesView, "/barber/udhari": udhariView, "/barber/history": historyView },
@@ -110,6 +118,7 @@ function ask(title, fields, ok, fn) {
 const F = {
   name: v => ({ name: "name", label: "नाव", value: v, attrs: "required minlength=2 maxlength=80" }),
   user: v => ({ name: "username", label: "वापरकर्ता नाव (लॉगिनसाठी)", value: v, attrs: 'required pattern="[a-zA-Z0-9_.]{3,30}" autocapitalize="none"' }),
+  mobile: v => ({ name: "mobile", label: "मोबाईल नंबर", value: v, attrs: 'required type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}"' }),
   sname: v => ({ name: "name", label: "सेवेचे नाव", value: v, attrs: "required minlength=2 maxlength=40" }),
   price: v => ({ name: "price", label: "किंमत (₹)", value: v, attrs: "required type=number inputmode=numeric min=1 max=100000" }),
   dur: v => ({ name: "duration_min", label: "लागणारा वेळ (मिनिटे)", value: v, attrs: "required type=number inputmode=numeric min=5 max=480 step=5" }),
@@ -117,7 +126,8 @@ const F = {
 const mseg = () => `<button type="button" class="${method === "cash" ? "on" : ""}" data-act="method" data-m="cash">रोख</button><button type="button" class="${method === "upi" ? "on" : ""}" data-act="method" data-m="upi">UPI</button>`;
 const dateChips = (dates, sel, act) => `<div class="dates">${dates.map((x, i) => `<button type="button" class="${x === sel ? "on" : ""}" data-act="${act}" data-date="${x}">${dayLbl(x, i)}</button>`).join("")}</div>`;
 const slotGrid = (slots, sel, act) => `<div class="slots">${slots.map((s, i) => { const [p, t] = tparts(s.time); return `<button type="button" style="--i:${i}" class="${s.time === sel ? "pick" : ""}" ${s.free ? "" : "disabled"} data-act="${act}" data-time="${s.time}"><small>${s.lunch ? "जेवण" : p}</small><b>${t}</b></button>`; }).join("")}</div>`;
-const statusChip = a => a.status === "cancelled" ? `<span class="chip off">रद्द</span>` : a.due === 0 ? `<span class="chip ok">पूर्ण भरले</span>` : `<span class="chip warn">${a.paid ? "अंशतः · " : "उधार · "}बाकी ${rs(a.due)}</span>`;
+const slotsOrNote = (slots, sel, act, note) => note ? `<p class="empty">${esc(note)}</p>` : slots.length ? slotGrid(slots, sel, act) : `<p class="empty">या दिवशी वेळ शिल्लक नाही.</p>`;
+const statusChip = a => a.status === "cancelled" ? `<span class="chip off">रद्द</span>` : a.pay_pending ? `<span class="chip warn">पेमेंट नोंद बाकी</span>` : a.due === 0 ? `<span class="chip ok">पूर्ण भरले</span>` : `<span class="chip warn">${a.paid ? "अंशतः · " : "उधार · "}बाकी ${rs(a.due)}</span>`;
 
 /* ---------- install as an app (PWA) ---------- */
 let deferredInstall = null;
@@ -156,35 +166,55 @@ const bellDialog = () => modal(notesHtml(), "nd");
 async function nRefresh() { await pollNotif(); const d = $("#nd"); if (d) d.innerHTML = notesHtml(); }
 
 /* ---------- login / registration ---------- */
-function authView(mode = "login", role = "customer") {
+// the scanned barber code survives a reload or a switch to the login tab
+const store = {
+  v: "",
+  get() { try { return sessionStorage.getItem("join") || this.v; } catch { return this.v; } },
+  set(x) { this.v = x; try { x ? sessionStorage.setItem("join", x) : sessionStorage.removeItem("join"); } catch {} },
+};
+const mobileField = `<label>मोबाईल नंबर (१० अंकी)<input name="mobile" type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}" autocomplete="tel-national" required></label>`;
+const pwField = auto => `<label>पासवर्ड<span class="pw"><input name="password" type="password" minlength="6" autocomplete="${auto}" required><button type="button" class="eye" data-act="eye" aria-label="पासवर्ड दाखवा">${ico.eye}</button></span></label>`;
+function authView(mode = "login", role = "customer", join = "") {
   clearInterval(timer); delete document.body.dataset.role;
-  const reg = mode === "register";
+  const reg = mode === "register", code = join || store.get();
+  const regHref = code ? "/join/" + code : "/register";
+  const fields = !reg
+    ? `<label>मोबाईल नंबर (ग्राहक) किंवा वापरकर्ता नाव (न्हावी)<input name="username" autocomplete="username" autocapitalize="none" required></label>${pwField("current-password")}`
+    : role === "barber"
+      ? `<p class="hint">प्रशासकाने दिलेला नोंदणी कोड येथे टाका.</p><label>वापरकर्ता नाव<input name="username" autocomplete="username" autocapitalize="none" required></label><label>नोंदणी कोड<input name="code" autocapitalize="characters" maxlength="12" required></label>${pwField("new-password")}`
+      : code
+        ? `<p class="hint" id="jb">न्हाव्याची माहिती येत आहे…</p><label>नाव<input name="name" autocomplete="name" minlength="2" maxlength="80" required></label>${mobileField}${pwField("new-password")}`
+        : `<p class="empty">नोंदणीसाठी तुमच्या न्हाव्याचा QR फोनच्या कॅमेऱ्याने स्कॅन करा.</p>`;
+  const form = !reg || role === "barber" || code;
   $("#app").className = "authwrap";
   $("#app").innerHTML = `<div class="pole"></div><section class="hero2"><div class="wrap"><h1 class="sr-only">${APP}</h1><div class="herologo"><img src="/static/logo-gold.webp" alt="${APP}" width="640" height="516"><i class="shine"></i></div><p class="lead">रांगेत उभे राहू नका, तुमची वेळ आरक्षित करा.</p></div></section>
-  <div class="sheet"><div class="tabs"><a data-link href="/login" class="${reg ? "" : "on"}">लॉगिन</a><a data-link href="/register" class="${reg ? "on" : ""}">नोंदणी</a></div>
-  <form id="af">
-   ${reg ? `<div class="seg"><a data-link href="/register/customer" class="${role === "customer" ? "on" : ""}">ग्राहक</a><a data-link href="/register/barber" class="${role === "barber" ? "on" : ""}">न्हावी</a></div><p class="hint">तुम्हाला मिळालेला नोंदणी कोड येथे टाका.</p>` : ""}
-   <label>वापरकर्ता नाव<input name="username" autocomplete="username" autocapitalize="none" required></label>
-   ${reg ? `<label>नोंदणी कोड<input name="code" autocapitalize="characters" maxlength="12" required></label>` : ""}
-   ${reg && role === "customer" ? `<label>मोबाईल नंबर (१० अंकी)<input name="mobile" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}" required></label><p class="hint" style="margin-top:-6px">एका मोबाईल नंबरवर एकच ग्राहक खाते असू शकते.</p>` : ""}
-   <label>पासवर्ड<span class="pw"><input name="password" type="password" minlength="6" autocomplete="${reg ? "new-password" : "current-password"}" required><button type="button" class="eye" data-act="eye" aria-label="पासवर्ड दाखवा">${ico.eye}</button></span></label>
-   <p class="err" id="ae"></p><button class="primary wide">${reg ? "नोंदणी करा" : "लॉगिन करा"}</button></form>
+  <div class="sheet"><div class="tabs"><a data-link href="/login" class="${reg ? "" : "on"}">लॉगिन</a><a data-link href="${regHref}" class="${reg ? "on" : ""}">नोंदणी</a></div>
+  <form id="af">${fields}<p class="err" id="ae"></p>${form ? `<button class="primary wide">${reg ? "नोंदणी करा" : "लॉगिन करा"}</button>` : ""}</form>
+  ${reg ? `<p class="hint" style="text-align:center">${role === "barber" ? `<a data-link href="${regHref}">ग्राहक नोंदणी</a>` : `न्हावी आहात? <a data-link href="/register/barber">येथे नोंदणी करा</a>`}</p>` : ""}
   <button class="ghost wide" data-act="install" id="inst2" hidden style="margin-top:12px">ॲप इंस्टॉल करा</button><p class="hint" id="ioshint" hidden>iPhone वर: खाली शेअर बटण दाबा, नंतर “Add to Home Screen” निवडा.</p></div>`;
   paintInstall();
+  if (reg && role === "customer" && code) api("/join/" + code).then(r => { const e = $("#jb"); if (e) e.innerHTML = `<b>${esc(r.barber)}</b> यांच्याकडे नोंदणी करा. खाते आधीच असेल तर लॉगिन करा.`; }).catch(x => { store.set(""); const e = $("#jb"); if (e) e.textContent = x.message; });
   $("#af").onsubmit = async e => {
     e.preventDefault();
-    try { me = await api(reg ? "/register/" + role : "/login", "POST", Object.fromEntries(new FormData(e.target))); go(HOME[me.role], true); }
-    catch (x) { $("#ae").textContent = x.message; }
+    if (!form) return;
+    const body = Object.fromEntries(new FormData(e.target));
+    if (reg && role === "customer") body.join = code;
+    try {
+      me = await api(reg ? "/register/" + role : "/login", "POST", body);
+      if (reg) store.set("");
+      go(HOME[me.role], true);
+    } catch (x) { $("#ae").textContent = x.message; }
   };
 }
 
 /* ---------- people lists ---------- */
 async function loadPeople(base) {
   people = await api(base);
+  if (base !== "/admin/barbers") people.forEach(p => { p.registered = !!p.registered; });
   const pending = people.filter(p => !p.registered).length;
   if (base === "/admin/barbers") stats([[people.length, "एकूण न्हावी", "", "violet"], [people.filter(p => p.registered && p.is_active && p.is_available).length, "आता उपलब्ध", "", "emerald"], [pending, "नोंदणी बाकी", "", "amber"]]);
   else stats([[people.length, "एकूण ग्राहक", "", "sky"], [people.filter(p => p.balance > 0).length, "उधार असलेले", "", "amber"], [people.reduce((s, p) => s + Math.max(0, p.balance || 0), 0), "एकूण उधार", "₹", "rose"]]);
-  put($("#people"), people.map(p => base === "/admin/barbers" ? pcard(p, base) : ccard(p, base)).join("") || EMPTY('अजून कोणीही नाही. वर "नवीन" बटण दाबून सुरुवात करा.'));
+  put($("#people"), people.map(p => base === "/admin/barbers" ? pcard(p, base) : ccard(p, base)).join("") || EMPTY(base === "/admin/barbers" ? 'अजून कोणीही नाही. वर "नवीन" बटण दाबून सुरुवात करा.' : "अजून ग्राहक नाहीत. वरचा QR त्यांना स्कॅन करायला सांगा."));
 }
 const stChip = p => !p.registered ? `<span class="chip warn">नोंदणी बाकी</span>` : p.is_active ? `<span class="chip ok">सक्रिय</span>` : `<span class="chip off">निष्क्रिय</span>`;
 const codeBox = p => p.code ? `<p class="code">नोंदणी कोड: <b>${esc(p.code)}</b> <button class="link" data-act="copy" data-v="${esc(p.code)}">कॉपी करा</button></p>` : "";
@@ -197,11 +227,17 @@ function pcard(p, base) {
   return `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(p.name)}">${ini(p.name)}${live ? `<i class="dot ${p.is_available ? "on" : ""}"></i>` : ""}</span><div><h3>${esc(p.name)}</h3><p class="sub">@${esc(p.username)}</p></div></div><div class="chips">${stChip(p)}${live ? `<span class="chip ${p.is_available ? "ok live" : "off"}">${p.is_available ? "उपलब्ध" : "अनुपलब्ध"}</span>` : ""}</div></div>${codeBox(p)}<div class="acts">${manageBtns(p, base)}</div></article>`;
 }
 function ccard(p, base) {
-  const own = p.own;
-  return `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(p.name)}">${ini(p.name)}</span><div><h3>${esc(p.name)}</h3><p class="sub">@${esc(p.username)}</p>${p.mobile ? `<p class="sub">मोबाईल: ${esc(p.mobile)}</p>` : ""}</div></div><div class="chips">${own ? stChip(p) : ""}${p.balance > 0 ? `<span class="chip warn">उधार ${rs(p.balance)}</span>` : ""}</div></div>${codeBox(p)}
+  const d = `data-base="${base}" data-id="${p.id}"`;
+  const manage = p.shared ? "" : `<button class="ghost mini" data-act="cEdit" ${d}>बदल करा</button><button class="ghost mini" data-act="cPass" ${d}>नवीन पासवर्ड</button><button class="ghost mini" data-act="pToggle" ${d} data-on="${p.is_active ? 0 : 1}">${p.is_active ? "निष्क्रिय करा" : "सक्रिय करा"}</button><button class="ghost mini danger" data-act="pDel" ${d}>हटवा</button>`;
+  return `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(p.name)}">${ini(p.name)}</span><div><h3>${esc(p.name)}</h3><p class="sub">${p.mobile ? "मोबाईल: " + esc(p.mobile) : "मोबाईल नंबर नाही"}</p></div></div><div class="chips">${p.is_active ? "" : `<span class="chip off">निष्क्रिय</span>`}${p.balance > 0 ? `<span class="chip warn">उधार ${rs(p.balance)}</span>` : ""}</div></div>
   <div class="meta"><span>${p.visits} भेटी पूर्ण</span></div>
-  <div class="acts"><button class="ghost mini" data-act="custHist" data-id="${p.id}">इतिहास</button><button class="ghost mini" data-act="udhariAdd" data-id="${p.id}" data-name="${esc(p.name)}">उधार जोडा</button>${p.balance > 0 ? `<button class="go mini" data-act="pay" data-id="${p.id}" data-bal="${p.balance}" data-name="${esc(p.name)}">रक्कम जमा</button>` : ""}${own ? manageBtns(p, base) : ""}</div></article>`;
+  <div class="acts"><button class="ghost mini" data-act="custHist" data-id="${p.id}">इतिहास</button><button class="ghost mini" data-act="udhariAdd" data-id="${p.id}" data-name="${esc(p.name)}">उधार जोडा</button>${p.balance > 0 ? `<button class="go mini" data-act="pay" data-id="${p.id}" data-bal="${p.balance}" data-name="${esc(p.name)}">रक्कम जमा</button>` : ""}${manage}</div></article>`;
 }
+
+/* ---------- barber: registration QR (one permanent QR for all of this barber's customers) ---------- */
+let joinQR = null;
+const joinHtml = q => `<p class="sub">ग्राहकाने हा QR फोनच्या कॅमेऱ्याने स्कॅन करून नाव, मोबाईल नंबर आणि पासवर्ड टाकावा. हा QR नेहमी तोच राहतो, त्यामुळे दुकानात छापून लावा.</p><img class="qrbig" src="${q.image}" alt="ग्राहक नोंदणी QR"><div class="row"><a class="gold" download="customer-qr.png" href="${q.image}">QR डाउनलोड करा</a><button class="ghost" data-act="copy" data-v="${esc(q.url)}">लिंक कॉपी करा</button></div>`;
+const getJoinQR = async () => (joinQR?.id === me.id ? joinQR : (joinQR = { ...(await api("/barber/join-qr")), id: me.id }));
 
 /* ---------- admin ---------- */
 function adminView() {
@@ -212,26 +248,36 @@ function adminView() {
 
 /* ---------- barber: today / customers ---------- */
 function barberView(tab) {
-  layout(`<h2 class="hi">नमस्कार,<br><span class="gname">${esc(me.name)}</span></h2><section id="av"></section><div id="lunch"></div><div id="stats" class="stats"></div>`,
-    tab === "today" ? `<div id="today">${SKEL}</div>` : `<div class="sechead"><h2 class="sec">माझे ग्राहक</h2><button class="primary" data-act="pAdd" data-base="/barber/customers">${ico.plus} नवीन ग्राहक</button></div><div id="people">${SKEL}</div>`, nav(BNAV));
-  paintAvail(); paintLunch();
+  layout(`<h2 class="hi">नमस्कार,<br><span class="gname">${esc(me.name)}</span></h2><section id="shop"></section><section id="av"></section><div id="lunch"></div><div id="stats" class="stats"></div>`,
+    tab === "today" ? `<button class="ghost wide" data-act="joinqr" style="margin-bottom:10px">${ico.qr} ग्राहक नोंदणी QR</button><div id="today">${SKEL}</div>` : `<article class="card qrcard" id="joinbox"></article><h2 class="sec">माझे ग्राहक</h2><div id="people">${SKEL}</div>`, nav(BNAV));
+  paintShop(); paintAvail(); paintLunch();
+  if (tab !== "today") run(async () => { const q = await getJoinQR(), e = $("#joinbox"); if (e) e.innerHTML = `<h3>ग्राहक नोंदणी QR</h3>${joinHtml(q)}`; });
   poll(tab === "today" ? loadToday : () => loadPeople("/barber/customers"));
 }
+function paintShop() {
+  const el = $("#shop"); if (!el) return;
+  const on = me.shop_open;
+  el.innerHTML = `<article class="card shop ${on ? "on" : ""}"><div class="top"><div><h3>${on ? "दुकान उघडे आहे" : me.closed_today ? "आज दुकान बंद आहे" : "दुकान अजून उघडलेले नाही"}</h3><p class="sub">वेळ: ${fmtT(me.open_time)} ते ${fmtT(me.close_time)} · बंद होण्याच्या वेळी आपोआप बंद</p></div><span class="chip ${on ? "ok live" : "off"}">${on ? "उघडे" : "बंद"}</span></div>
+  <div class="row">${on ? `<button class="ghost danger" data-act="shopClose">दुकान बंद करा</button>` : `<button class="go" data-act="shopOpen">दुकान उघडा</button>${me.closed_today ? "" : `<button class="ghost" data-act="shopOff">आज सुट्टी</button>`}`}<button class="ghost" data-act="shopHours">${ico.edit} वेळ बदला</button></div></article>`;
+}
 function paintAvail() {
-  const on = me.is_available, el = $("#av"); if (!el) return;
+  const el = $("#av"); if (!el) return;
+  el.hidden = !me.shop_open;
+  const on = me.is_available && !me.full;
   el.className = "avail" + (on ? " on" : "");
-  el.innerHTML = `<div><b>${on ? "तुम्ही उपलब्ध आहात" : "तुम्ही अनुपलब्ध आहात"}</b><p class="sub">${on ? "ग्राहक तुमच्याकडे बुकिंग करू शकतात" : "ग्राहकांना बुकिंग करता येणार नाही"}</p></div><button class="sw" role="switch" aria-checked="${on}" aria-label="उपलब्धता" data-act="avail"></button>`;
+  el.innerHTML = `<div><b>${on ? "तुम्ही उपलब्ध आहात" : "तुम्ही अनुपलब्ध आहात"}</b><p class="sub">${me.full ? "आजची शेवटची सेवा सुरू आहे, आज नवीन बुकिंग बंद" : on ? "ग्राहक तुमच्याकडे बुकिंग करू शकतात" : "आज नवीन बुकिंग करता येणार नाही"}</p></div><button class="sw" role="switch" aria-checked="${!!me.is_available}" aria-label="उपलब्धता" data-act="avail"></button>`;
 }
 const metaRow = a => `<div class="meta"><span>${rs(a.total)}</span><span>अंदाजे ${mins(a.duration)}</span></div>`;
 let running = false;
 const fmtClock = x => { x = Math.max(0, Math.floor(x)); const h = Math.floor(x / 3600), m = Math.floor(x % 3600 / 60), p = n => String(n).padStart(2, "0"); return (h ? h + ":" : "") + p(m) + ":" + p(x % 60); };
 setInterval(() => $$(".tmr").forEach(e => { e.textContent = fmtClock(+e.dataset.s + (Date.now() - +e.dataset.t) / 1000); }), 1000);
 const head = a => `<div class="top"><div class="id"><span class="av" style="${avs(a.customer)}">${ini(a.customer)}</span><div><h3>${esc(a.customer)}</h3><p class="sub">${esc(a.mobile || "")}</p></div></div>`;
+const prio = a => a.priority ? `<p class="delay">पहिले प्राधान्य — आधी दुकान बंद असल्याने सेवा मिळाली नव्हती</p>` : "";
 function apptCard(a) {
   byId[a.id] = a;
-  const notYet = a.kind === "slot" && a.can_start === false, lock = running || notYet;
-  const note = notYet ? `ही भेट ${fmtT(a.time)} ची आहे, ${mins(a.starts_in)} नंतर सुरू करता येईल. आधी घ्यायची असल्यास "वेळ बदला" वापरा.` : running ? "आधी सुरू असलेली सेवा पूर्ण करा." : "";
-  return `<article class="card">${head(a)}<span class="chip">${a.kind === "queue" ? "रांगेत क्र. " + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}
+  const notYet = a.kind === "slot" && a.can_start === false, lock = running || notYet || !me.shop_open;
+  const note = !me.shop_open ? "सेवा सुरू करण्यासाठी आधी दुकान उघडा." : notYet ? `ही भेट ${fmtT(a.time)} ची आहे, ${mins(a.starts_in)} नंतर सुरू करता येईल. आधी घ्यायची असल्यास "वेळ बदला" वापरा.` : running ? "आधी सुरू असलेली सेवा पूर्ण करा." : "";
+  return `<article class="card">${head(a)}<span class="chip">${a.kind === "queue" ? "रांगेत क्र. " + a.pos : fmtD(a.date) + ", " + fmtT(a.time)}</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}${prio(a)}
   ${a.delay >= 5 ? `<p class="delay">अंदाजे सुरू होण्याची वेळ ${fmtT(a.eta)} — सुमारे ${a.delay} मिनिटे उशीर</p>` : ""}
   ${a.early ? `<div class="offer"><span>तुम्ही मोकळे आहात. ही भेट ${fmtT(a.early.time)} ला आधी घेता येईल.</span><button class="gold mini" data-act="prepone" data-id="${a.id}" data-date="${a.early.date}" data-time="${a.early.time}">आधी घ्या</button></div>` : ""}
   <div class="row three"><button class="go" data-act="start" data-id="${a.id}" ${lock ? "disabled" : ""}>स्वीकारा व सुरू करा</button><button class="ghost" data-act="resch" data-id="${a.id}">वेळ बदला</button><button class="ghost danger" data-act="bcancel" data-id="${a.id}">रद्द करा</button></div>${note ? `<p class="hint" style="margin:8px 2px 0">${note}</p>` : ""}</article>`;
@@ -262,10 +308,32 @@ function lunchDialog() {
 async function loadToday() {
   const d = await api("/barber/appointments"), s = d.summary;
   running = d.running.length > 0;
+  Object.assign(me, d.shop, { is_available: d.available, full: d.full });
+  paintShop(); paintAvail();
   stats([[s.done, "आज पूर्ण", "", "violet"], [s.collected, "आज जमा", "₹", "emerald"], [s.outstanding, "एकूण उधार", "₹", "rose"]]);
   const cl = d.claims || [];
   $("a[href='/barber']")?.setAttribute("data-n", cl.length);
-  put($("#today"), (cl.length ? `<h2 class="sec">पेमेंट पडताळणी <span class="count">${cl.length}</span></h2>${cl.map(claimCard).join("")}` : "") + (running ? `<h2 class="sec">सध्या सुरू</h2>${d.running.map(runCard).join("")}` : "") + `<h2 class="sec">रांग <span class="count">${d.queue.length}</span></h2>${d.queue.map(apptCard).join("") || EMPTY("रांगेत कोणीही नाही.")}<h2 class="sec">आरक्षित वेळा <span class="count">${d.slots.length}</span></h2>${d.slots.map(apptCard).join("") || EMPTY("आरक्षित वेळा नाहीत.")}`);
+  const unb = d.unbilled || [];
+  put($("#today"), (unb.length ? `<h2 class="sec">पेमेंट नोंदवा <span class="count">${unb.length}</span></h2>${unb.map(unbilledCard).join("")}` : "") + (cl.length ? `<h2 class="sec">पेमेंट पडताळणी <span class="count">${cl.length}</span></h2>${cl.map(claimCard).join("")}` : "") + (running ? `<h2 class="sec">सध्या सुरू</h2>${d.running.map(runCard).join("")}` : "") + `<h2 class="sec">रांग <span class="count">${d.queue.length}</span></h2>${d.queue.map(apptCard).join("") || EMPTY("रांगेत कोणीही नाही.")}<h2 class="sec">आरक्षित वेळा <span class="count">${d.slots.length}</span></h2>${d.slots.map(apptCard).join("") || EMPTY("आरक्षित वेळा नाहीत.")}`);
+}
+
+function unbilledCard(a) {
+  byId[a.id] = a;
+  return `<article class="card">${head(a)}<span class="chip warn">पेमेंट बाकी</span></div><p class="lines">${esc(a.items.join(", "))}</p>${metaRow(a)}<p class="sub">दुकान बंद होताना आपोआप पूर्ण झाले (${esc(a.when)}).</p><div class="row"><button class="go" data-act="done" data-id="${a.id}">पेमेंट नोंदवा</button></div></article>`;
+}
+async function shopCall(path, msg) {
+  const r = await api("/barber/shop/" + path, "POST", {});
+  Object.assign(me, r); if (path === "close") me.full = false;
+  paintShop(); paintAvail();
+  toast(r.moved ? `दुकान उघडले. ${r.moved} भेटींच्या वेळा बदलल्या, ग्राहकांना कळवले` : msg); refresh();
+}
+function hoursDialog() {
+  const d = modal(`<h3>दुकानाची वेळ</h3><p class="sub">रोज उघडण्याची आणि बंद होण्याची वेळ. बंद होण्याच्या वेळी दुकान आपोआप बंद होते आणि सुरू असलेली सेवा पूर्ण नोंदवली जाते.</p>
+  <label>उघडण्याची वेळ<input id="ho" type="time" value="${me.open_time}"></label><label>बंद होण्याची वेळ<input id="hc" type="time" value="${me.close_time}"></label><p class="err"></p><div class="row"><button class="ghost" data-act="close">मागे</button><button class="primary" id="hgo">जतन करा</button></div>`);
+  $("#hgo", d).onclick = async () => {
+    try { const r = await api("/barber/shop/hours", "PUT", { open: $("#ho", d).value, close: $("#hc", d).value }); Object.assign(me, r); d.close(); paintShop(); toast("वेळ जतन केली" + (r.conflicts ? ` — ${r.conflicts} भेटी या वेळेबाहेर आहेत, त्या बदला` : "")); refresh(); }
+    catch (x) { $(".err", d).textContent = x.message; }
+  };
 }
 
 /* ---------- barber: bill, cancel, reschedule, customer history, payments ---------- */
@@ -273,7 +341,7 @@ let pmode = "full";
 function billDialog(a) {
   method = "cash"; pmode = "full";
   const d = modal(`<h3>बिल — ${esc(a.customer)}</h3><div class="bill">${a.lines.map(i => `<div class="ln"><span>${esc(i.name)}</span><b>${rs(i.price)}</b></div>`).join("")}<div class="ln tot"><span>एकूण</span><b>${rs(a.total)}</b></div></div>
-  <div class="took">लागलेला वेळ: <b>${fmtClock(a.elapsed + (Date.now() - a._t) / 1000)}</b> <small>(अंदाजे ${mins(a.duration)})</small></div>
+  <div class="took">लागलेला वेळ: <b>${a.pay_pending ? mins(a.taken || 0) : fmtClock(a.elapsed + (Date.now() - a._t) / 1000)}</b> <small>(अंदाजे ${mins(a.duration)})</small></div>
   <div class="seg" id="pseg"></div>
   <div id="amtbox"><label>भरलेली रक्कम (₹)<input id="paid" type="number" inputmode="numeric" min="0" max="${a.total}" value="${a.total}"></label></div>
   <div class="seg" id="mseg">${mseg()}</div><button type="button" class="ghost wide mini" data-act="showqr" id="qrbtn">${ico.qr} ग्राहकाला पेमेंट QR दाखवा</button><p id="due" class="duehint"></p><p class="err"></p>
@@ -298,12 +366,12 @@ function cancelDialog(a) {
 }
 async function loadResch(date) {
   const r = await api(`/slots?duration=${rsch.a.duration || 30}&exclude=${rsch.a.id}${date ? "&date=" + date : ""}`);
-  Object.assign(rsch, { dates: r.dates, date: r.date, slots: r.slots, time: null }); paintResch();
+  Object.assign(rsch, { dates: r.dates, date: r.date, slots: r.slots, note: r.note, time: null }); paintResch();
 }
 function paintResch() {
   const d = $("#rs"); if (!d) return;
   const keep = $("#rwhy", d)?.value || "", st = d.scrollTop, a = rsch.a;
-  d.innerHTML = `<h3>वेळ बदला — ${esc(a.customer)}</h3><p class="sub">लागणारा वेळ: ${mins(a.duration)}</p><p class="hint" style="margin:6px 2px">आधीची वेळ निवडल्यास भेट लवकर होईल आणि जुनी वेळ लगेच मोकळी होईल.</p>${dateChips(rsch.dates, rsch.date, "rdate")}${slotGrid(rsch.slots, rsch.time, "rpick")}
+  d.innerHTML = `<h3>वेळ बदला — ${esc(a.customer)}</h3><p class="sub">लागणारा वेळ: ${mins(a.duration)}</p><p class="hint" style="margin:6px 2px">आधीची वेळ निवडल्यास भेट लवकर होईल आणि जुनी वेळ लगेच मोकळी होईल.</p>${dateChips(rsch.dates, rsch.date, "rdate")}${slotsOrNote(rsch.slots, rsch.time, "rpick", rsch.note)}
   <label>कारण (ऐच्छिक)<input id="rwhy" maxlength="200" value="${esc(keep)}"></label><p class="err"></p><div class="row"><button class="ghost" data-act="close">मागे</button><button class="primary" data-act="rgo" ${rsch.time ? "" : "disabled"}>वेळ बदला</button></div>`;
   d.scrollTop = st;
 }
@@ -436,17 +504,19 @@ function customerView() {
     stats([[b.filter(x => x.is_available).length, "उपलब्ध न्हावी", "", "emerald"], [b.reduce((s, x) => s + x.queue, 0), "रांगेत एकूण", "", "amber"]]);
     put($("#mine"), m.map(mineCard).join(""));
     const has = m.length > 0;
-    put($("#barbers"), (has ? `<p class="hint">नवीन बुकिंगसाठी आधी सध्याची भेट रद्द करा.</p>` : "") + (b.map(x => bcard(x, has)).join("") || EMPTY("सध्या कोणतेही न्हावी नाहीत.")));
+    shops = b;
+    put($("#barbers"), (has ? `<p class="hint">नवीन बुकिंगसाठी आधी सध्याची भेट रद्द करा.</p>` : "") + (b.map(x => bcard(x, has)).join("") || EMPTY("तुमच्या न्हाव्याचा QR फोनच्या कॅमेऱ्याने स्कॅन करा, म्हणजे ते येथे दिसतील.")));
   });
 }
 const mineCard = a => a.status === "in_progress" ? `<article class="card mine run"><div class="qring">${ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे</p><p class="big">तुमची सेवा सुरू आहे</p><p class="k">${esc(a.items.join(", "))}</p><div class="meta dk"><span>${rs(a.total)}</span><span>अंदाजे ${mins(a.duration)}</span><span>सुरू होऊन <b class="tmr" data-s="${a.elapsed}" data-t="${Date.now()}">${fmtClock(a.elapsed)}</b></span></div></div></article>` : `<article class="card mine"><div class="qring">${a.kind === "queue" ? `<b>${a.pos}</b>` : ico.today}</div><div class="mt"><p class="k">${esc(a.barber)} यांच्याकडे तुमची भेट</p><p class="big">${a.kind === "queue" ? (a.pos === 1 ? "तुम्ही पुढचे आहात" : "रांगेत तुमचा क्रमांक") : fmtT(a.time) + "<br><span class='k'>" + fmtD(a.date) + "</span>"}</p><p class="k">${esc(a.items.join(", "))}</p>
-  <div class="meta dk"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>अंदाजे प्रतीक्षा ${mins(a.wait)}</span>` : ""}${a.delay >= 5 ? `<span>अंदाजे ${fmtT(a.eta)} (${a.delay} मि. उशीर)</span>` : ""}</div><div class="mrow"><button class="light mini" data-act="cancel" data-id="${a.id}">भेट रद्द करा</button>${a.kind === "slot" ? `<button class="light mini" data-act="preq" data-id="${a.id}">लवकर यायचे आहे?</button>` : ""}</div></div></article>`;
-const bcard = (x, has) => `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(x.name)}">${ini(x.name)}<i class="dot ${x.is_available ? "on" : ""}"></i></span><div><h3>${esc(x.name)}</h3><p class="sub">रांगेत ${x.queue} जण</p>${x.wait ? `<p class="sub">अंदाजे प्रतीक्षा ${mins(x.wait)}</p>` : ""}${x.lunch_start ? `<p class="sub">${x.on_lunch ? "सध्या जेवणाची वेळ" : "जेवण"}: ${fmtT(x.lunch_start)} – ${fmtT(x.lunch_end)}</p>` : ""}</div></div><span class="chip ${x.is_available ? "ok live" : "off"}">${x.is_available ? "उपलब्ध" : "अनुपलब्ध"}</span></div>
-  <div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${x.is_available && !has && x.services ? "" : "disabled"}>सेवा निवडा व बुक करा</button></div>${x.services ? "" : `<p class="hint">या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.</p>`}</article>`;
+  ${a.priority ? `<p class="k"><b>तुम्हाला पहिले प्राधान्य आहे</b></p>` : a.missed ? `<p class="k"><b>दुकान बंद आहे. उघडताच तुम्हाला पहिले प्राधान्य मिळेल.</b></p>` : ""}<div class="meta dk"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>अंदाजे प्रतीक्षा ${mins(a.wait)}</span>` : ""}${a.delay >= 5 ? `<span>अंदाजे ${fmtT(a.eta)} (${a.delay} मि. उशीर)</span>` : ""}</div><div class="mrow"><button class="light mini" data-act="cancel" data-id="${a.id}">भेट रद्द करा</button>${a.kind === "slot" ? `<button class="light mini" data-act="preq" data-id="${a.id}">लवकर यायचे आहे?</button>` : ""}</div></div></article>`;
+const bcard = (x, has) => `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(x.name)}">${ini(x.name)}<i class="dot ${x.is_available ? "on" : ""}"></i></span><div><h3>${esc(x.name)}</h3><p class="sub">${x.shop_open ? "दुकान उघडे" : "दुकान बंद"} · ${fmtT(x.open_time)} ते ${fmtT(x.close_time)}</p><p class="sub">रांगेत ${x.queue} जण</p>${x.wait ? `<p class="sub">अंदाजे प्रतीक्षा ${mins(x.wait)}</p>` : ""}${x.lunch_start ? `<p class="sub">${x.on_lunch ? "सध्या जेवणाची वेळ" : "जेवण"}: ${fmtT(x.lunch_start)} – ${fmtT(x.lunch_end)}</p>` : ""}</div></div><span class="chip ${x.is_available ? "ok live" : "off"}">${x.is_available ? "उपलब्ध" : "अनुपलब्ध"}</span></div>
+  ${x.today_note ? `<p class="hint">${esc(x.today_note)}. पुढच्या दिवसाची वेळ आरक्षित करता येईल.</p>` : ""}<div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${!has && x.services ? "" : "disabled"}>सेवा निवडा व बुक करा</button></div>${x.services ? "" : `<p class="hint">या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.</p>`}</article>`;
 
 async function openBook(d) {
   const list = await api(`/barbers/${d.id}/services`);
-  bk = { id: +d.id, name: d.name, list, sel: new Set(), mode: "queue", date: null, time: null, dates: [], slots: null };
+  const canQueue = !!shops.find(x => x.id === +d.id)?.is_available;
+  bk = { id: +d.id, name: d.name, list, sel: new Set(), canQueue, mode: canQueue ? "queue" : "slot", date: null, time: null, dates: [], slots: null };
   modal("", "bk"); paintBook();
 }
 const bkTot = () => { const s = bk.list.filter(x => bk.sel.has(x.id)); return { n: s.length, price: s.reduce((a, x) => a + x.price, 0), dur: s.reduce((a, x) => a + x.duration_min, 0) }; };
@@ -456,8 +526,8 @@ function paintBook() {
   d.innerHTML = `<h3>${esc(bk.name)} — बुकिंग</h3><p class="sub" style="margin:4px 0 10px">सेवा निवडा (एकापेक्षा जास्त चालतील)</p>
   <div class="svlist">${bk.list.map((s, i) => `<button type="button" style="--c:${PAL[i % 6]}" class="svc ${bk.sel.has(s.id) ? "on" : ""}" data-act="svc" data-id="${s.id}"><span class="tick">${ico.check}</span><span class="nm">${esc(s.name)}<small>${mins(s.duration_min)}</small></span><b>${rs(s.price)}</b></button>`).join("") || EMPTY("सेवा उपलब्ध नाहीत.")}</div>
   <div class="sum"><div><small>एकूण किंमत</small><b>${rs(t.price)}</b></div><div><small>लागणारा वेळ</small><b>${t.dur ? mins(t.dur) : "—"}</b></div></div>
-  <div class="seg"><button type="button" class="${slotMode ? "" : "on"}" data-act="bmode" data-mode="queue">रांगेत सामील व्हा</button><button type="button" class="${slotMode ? "on" : ""}" data-act="bmode" data-mode="slot">वेळ आरक्षित करा</button></div>
-  ${slotMode ? (t.n ? (bk.slots ? dateChips(bk.dates, bk.date, "bdate") + slotGrid(bk.slots, bk.time, "bpick") : `<div class="card skel"></div>`) : `<p class="hint">आधी सेवा निवडा, म्हणजे योग्य वेळा दिसतील.</p>`) : ""}
+  <div class="seg"><button type="button" class="${slotMode ? "" : "on"}" data-act="bmode" data-mode="queue" ${bk.canQueue ? "" : "disabled"}>रांगेत सामील व्हा</button><button type="button" class="${slotMode ? "on" : ""}" data-act="bmode" data-mode="slot">वेळ आरक्षित करा</button></div>
+  ${slotMode ? (t.n ? (bk.slots ? dateChips(bk.dates, bk.date, "bdate") + slotsOrNote(bk.slots, bk.time, "bpick", bk.note) : `<div class="card skel"></div>`) : `<p class="hint">आधी सेवा निवडा, म्हणजे योग्य वेळा दिसतील.</p>`) : ""}
   <p class="err"></p><div class="row"><button class="ghost" data-act="close">मागे</button><button class="gold" data-act="bgo" ${t.n && (!slotMode || bk.time) ? "" : "disabled"}>${slotMode ? "वेळ आरक्षित करा" : "रांगेत सामील व्हा"}</button></div>`;
   d.scrollTop = st;
 }
@@ -465,7 +535,7 @@ async function loadBkSlots(date) {
   const t = bkTot(); if (!t.n) return paintBook();
   bk.slots = null; paintBook();
   const r = await api(`/slots?barber_id=${bk.id}&duration=${t.dur}${date ? "&date=" + date : ""}`);
-  Object.assign(bk, { dates: r.dates, date: r.date, slots: r.slots, time: null }); paintBook();
+  Object.assign(bk, { dates: r.dates, date: r.date, slots: r.slots, note: r.note, time: null }); paintBook();
 }
 
 /* ---------- customer: history ---------- */
@@ -490,6 +560,13 @@ const acts = {
   nDel: d => run(async () => { await api(`/notifications/${d.id}`, "DELETE"); await nRefresh(); }),
   nClear: () => { if (confirm("सर्व सूचना साफ करायच्या का?")) run(async () => { await api("/notifications", "DELETE"); await nRefresh(); }); },
   qrPick: () => $("#qrfile")?.click(),
+  joinqr: () => run(async () => { const q = await getJoinQR(); modal(`<h3>ग्राहक नोंदणी QR</h3>${joinHtml(q)}<div class="row"><button class="ghost" data-act="close">बंद करा</button></div>`); }),
+  shopOpen: () => run(() => shopCall("open", "दुकान उघडले")),
+  shopClose: () => { if (confirm("दुकान बंद करायचे का? सुरू असलेली सेवा पूर्ण नोंदवली जाईल.")) run(() => shopCall("close", "दुकान बंद केले")); },
+  shopOff: () => { if (confirm("आज सुट्टी नोंदवायची का? आजच्या बुकिंग असलेल्या ग्राहकांना कळवले जाईल.")) run(() => shopCall("close", "आज सुट्टी नोंदवली")); },
+  shopHours: hoursDialog,
+  cEdit: d => { const p = people.find(x => x.id == d.id); ask("बदल करा", [F.name(p.name), F.mobile(p.mobile || "")], "जतन करा", async v => { await api(`${d.base}/${d.id}`, "PATCH", v); refresh(); }); },
+  cPass: d => ask("नवीन पासवर्ड (ग्राहकाला टाकायला द्या)", [{ name: "password", label: "नवीन पासवर्ड", value: "", attrs: 'required type="password" minlength="6" maxlength="64" autocomplete="new-password"' }], "जतन करा", async v => { await api(`${d.base}/${d.id}`, "PATCH", v); toast("पासवर्ड बदलला"); refresh(); }),
   upiEdit: () => ask("UPI ID", [{ name: "upi_id", label: "UPI ID (उदा. name@ybl)", value: barberQR?.upi_id || "", attrs: 'required autocapitalize="none" maxlength="100"' }, { name: "upi_name", label: "नाव (ऐच्छिक)", value: barberQR?.upi_name || "", attrs: 'maxlength="80"' }], "जतन करा", async v => { await api("/barber/upi", "PUT", { upi_id: v.upi_id, upi_name: v.upi_name || null }); toast("UPI ID जतन केला"); refresh(); }),
   qrDel: () => { if (confirm("पेमेंट QR व UPI ID हटवायचे का?")) run(async () => { await api("/barber/qr", "DELETE"); refresh(); }); },
   showqr: () => run(async () => {

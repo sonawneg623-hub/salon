@@ -1,5 +1,5 @@
 """सलून बुकिंग — FastAPI backend (admin / barber / customer)."""
-import base64, json, math, os, re, secrets
+import asyncio, base64, json, math, os, re, secrets, threading, time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
@@ -22,7 +22,8 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
 IST = ZoneInfo("Asia/Kolkata")
-OPEN_AT, CLOSE_AT = os.getenv("OPEN_AT", "10:00"), os.getenv("CLOSE_AT", "21:00")
+OPEN_AT, CLOSE_AT = os.getenv("OPEN_AT", "10:00"), os.getenv("CLOSE_AT", "21:00")  # default hours; each barber can change their own
+LATE_GRACE = 10  # minutes a booking may be past its time when the shop opens before it counts as missed
 SLOT_MIN = int(os.getenv("SLOT_MINUTES", "30"))
 SECRET = os.getenv("SECRET_KEY", "dev-only-change-me")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
@@ -78,6 +79,20 @@ class User(Base):
     token_version = Column(Integer, default=0)  # bumped on password set/reset and deactivation: older JWTs stop working
     lunch_start = Column(String(5))  # barber's daily lunch break (HH:MM); no slots are offered inside it
     lunch_end = Column(String(5))
+    join_code = Column(String(16), unique=True)  # barber: the permanent code inside their registration QR
+    open_time = Column(String(5))  # barber's daily shop hours (default OPEN_AT / CLOSE_AT)
+    close_time = Column(String(5))
+    shop_open = Column(Boolean, default=False)
+    opened_on = Column(String(10))  # date the shop was last opened
+    opened_at = Column(String(5))  # first opening time on that date
+    closed_on = Column(String(10))  # date the barber (or the clock) closed the shop for the day
+
+
+class Link(Base):  # which customers belong to which barber (made by scanning the barber's QR)
+    __tablename__ = "barber_customers"
+    barber_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    customer_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
+    created_at = Column(DateTime, default=now)
 
 
 class Service(Base):  # each barber sets their own services, prices and durations
@@ -109,6 +124,8 @@ class Appointment(Base):
     taken_min = Column(Integer)  # real minutes the service took (started -> completed)
     delay_notified = Column(Integer, default=0)  # last delay (minutes) the customer was told about
     prepone_req_at = Column(DateTime)  # when the customer last asked to come earlier
+    priority = Column(Boolean, default=False)  # the shop could not serve this booking: first in line at the next opening
+    pay_pending = Column(Boolean, default=False)  # completed automatically at closing; the barber has not recorded money yet
 
 
 class SlotHold(Base):  # one row per occupied slot; the unique key makes double-booking impossible
@@ -169,9 +186,12 @@ class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment
 
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
-                     "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP"},
+                     "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
+                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE"},
     "payments": {"note": "VARCHAR(100)"},
-    "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)"},
+    "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
+              "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
+              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)"},
 }
 
 
@@ -190,6 +210,23 @@ def migrate():
     with engine.begin() as c:
         for q in todo:
             c.execute(text(q))
+        c.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_users_join_code ON users (join_code)"))
+
+
+def link(db, barber_id, customer_id):
+    if not db.get(Link, (barber_id, customer_id)):
+        db.add(Link(barber_id=barber_id, customer_id=customer_id))
+        db.flush()
+
+
+def backfill_links(db):  # customers from before the QR flow stay with the barbers they already know
+    pairs = set(db.query(Appointment.barber_id, Appointment.customer_id).distinct())
+    pairs |= set(db.query(Payment.barber_id, Payment.customer_id).distinct())
+    barber_ids = {i for (i,) in db.query(User.id).filter(User.role == "barber")}
+    pairs |= {(c.created_by, c.id) for c in db.query(User).filter(User.role == "customer") if c.created_by in barber_ids}
+    for b, c in pairs:
+        link(db, b, c)
+    db.commit()
 
 
 def get_db():
@@ -307,8 +344,23 @@ class RegBarber(BaseModel):
     password: Pw
 
 
-class RegCustomer(RegBarber):
+class RegCustomer(BaseModel):
+    join: str = Field(max_length=16)
+    name: Name
     mobile: Mobile
+    password: Pw
+
+
+class CustomerEdit(BaseModel):
+    name: Optional[Name] = None
+    mobile: Optional[Mobile] = None
+    password: Optional[Pw] = None
+    is_active: Optional[bool] = None
+
+
+class HoursIn(BaseModel):
+    open: str
+    close: str
 
 
 class AvailIn(BaseModel):
@@ -401,8 +453,22 @@ class LunchIn(BaseModel):
     end: HM = None
 
 
+def hours(bar):
+    return (bar.open_time if bar and bar.open_time else OPEN_AT), (bar.close_time if bar and bar.close_time else CLOSE_AT)
+
+
+def close_dt(bar, day):
+    return datetime.combine(day, dtime.fromisoformat(hours(bar)[1]))
+
+
+def shop_info(bar):
+    o, c = hours(bar)
+    return dict(shop_open=bool(bar.shop_open), open_time=o, close_time=c, closed_today=bar.closed_on == now().date().isoformat())
+
+
 def person(u):
-    return dict(id=u.id, role=u.role, name=u.name, username=u.username, mobile=u.mobile, is_active=u.is_active,
+    extra = shop_info(u) if u.role == "barber" else {}
+    return dict(**extra, id=u.id, role=u.role, name=u.name, username=None if u.role == "customer" else u.username, mobile=u.mobile, is_active=u.is_active,
                 is_available=u.is_available, lunch_start=u.lunch_start, lunch_end=u.lunch_end, registered=bool(u.password_hash),
                 code=None if u.password_hash else u.invite_code)
 
@@ -421,10 +487,27 @@ async def lifespan(app):
         if au and ap and not db.query(User).filter_by(role="admin").first():
             db.add(User(role="admin", name="प्रशासक", username=au.strip().lower(), password_hash=hash_pw(ap)))
             db.commit()
+        backfill_links(db)
+
+    async def tick():  # closes shops on time even when nobody is using the app (while the server is awake)
+        while True:
+            try:
+                await asyncio.to_thread(sweep, True)
+            except Exception as e:  # keep ticking
+                print("sweep failed:", e)
+            await asyncio.sleep(30)
+
+    task = asyncio.create_task(tick())
     yield
+    task.cancel()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+def auto_sweep(request: Request):  # also run on requests, so a server that was asleep catches up first
+    if request.url.path.startswith("/api/"):
+        sweep()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Depends(auto_sweep)])
 
 
 @app.exception_handler(RequestValidationError)
@@ -459,9 +542,11 @@ def login_response(u, response):
 
 @app.post("/api/login")
 def login(b: LoginIn, response: Response, db=Depends(get_db)):
-    u = db.query(User).filter_by(username=b.username.strip().lower()).first()
-    if not u or not u.is_active or not check_pw(b.password, u.password_hash):
-        raise HTTPException(401, "वापरकर्ता नाव किंवा पासवर्ड चुकीचा आहे")
+    name = re.sub(r"\s", "", b.username).lower()  # customers type their mobile number; barbers/admin their username
+    found = [db.query(User).filter_by(mobile=name, role="customer").first(), db.query(User).filter(User.username == name, User.role != "customer").first()]
+    u = next((x for x in found if x and x.is_active and check_pw(b.password, x.password_hash)), None)
+    if not u:
+        raise HTTPException(401, "मोबाईल नंबर / वापरकर्ता नाव किंवा पासवर्ड चुकीचा आहे")
     return login_response(u, response)
 
 
@@ -476,36 +561,60 @@ def me(u=Depends(current_user)):
     return person(u)
 
 
-def register(db, role, b, mobile=None):
-    u = db.query(User).filter_by(username=b.username, role=role).first()
+@app.post("/api/register/barber")
+def register_barber(b: RegBarber, response: Response, db=Depends(get_db)):
+    u = db.query(User).filter_by(username=b.username, role="barber").first()
     ok = u and u.is_active and u.invite_code and not u.password_hash and \
         secrets.compare_digest(u.invite_code.encode(), b.code.strip().upper().encode())
     if not ok:
         raise HTTPException(400, "वापरकर्ता नाव किंवा नोंदणी कोड चुकीचा आहे")
-    if mobile:
-        if u.mobile and u.mobile != mobile:  # a customer keeps the one number they registered with
-            raise HTTPException(400, "या खात्यासाठी नोंदवलेला मोबाईल नंबरच टाका")
-        if db.query(User).filter(User.mobile == mobile, User.id != u.id).first():
-            raise HTTPException(400, "हा मोबाईल नंबर आधीच दुसऱ्या ग्राहकाच्या खात्याशी जोडलेला आहे")
-        u.mobile = mobile
     u.password_hash, u.invite_code = hash_pw(b.password), None
     u.token_version = (u.token_version or 0) + 1
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(400, "हा मोबाईल नंबर आधीच दुसऱ्या ग्राहकाच्या खात्याशी जोडलेला आहे")
-    return u
+    db.commit()
+    return login_response(u, response)
 
 
-@app.post("/api/register/barber")
-def register_barber(b: RegBarber, response: Response, db=Depends(get_db)):
-    return login_response(register(db, "barber", b), response)
+def barber_by_join(db, code):
+    b = db.query(User).filter_by(join_code=(code or "").strip().upper(), role="barber").first() if code else None
+    if not b or not b.is_active or not b.password_hash:
+        raise HTTPException(404, "हा QR वैध नाही. न्हाव्याकडून नवीन QR घ्या")
+    return b
+
+
+@app.get("/api/join/{code}")
+def join_info(code: str, db=Depends(get_db)):
+    return {"barber": barber_by_join(db, code).name}
+
+
+@app.post("/api/join/{code}")  # a customer who already has an account scans another barber's QR
+def join_barber(code: str, u=Depends(need("customer")), db=Depends(get_db)):
+    b = barber_by_join(db, code)
+    link(db, b.id, u.id)
+    db.commit()
+    return {"barber": b.name}
 
 
 @app.post("/api/register/customer")
 def register_customer(b: RegCustomer, response: Response, db=Depends(get_db)):
-    return login_response(register(db, "customer", b, b.mobile), response)
+    bar = barber_by_join(db, b.join)
+    taken = HTTPException(400, "या मोबाईल नंबरचे खाते आधीच आहे. कृपया लॉगिन करा")
+    u = db.query(User).filter_by(mobile=b.mobile).first()
+    if u and (u.password_hash or u.role != "customer" or not u.is_active):
+        raise taken
+    if not u:  # "username" is only an internal key for customers; they never see or type it
+        u = User(role="customer", name=b.name, username="m" + b.mobile, mobile=b.mobile, created_by=bar.id)
+        db.add(u)
+    u.name, u.password_hash, u.invite_code = b.name, hash_pw(b.password), None
+    u.token_version = (u.token_version or 0) + 1
+    try:
+        db.flush()
+        link(db, bar.id, u.id)
+        notify(db, bar.id, "नवीन ग्राहक", f"{u.name} ({u.mobile}) यांनी तुमच्या QR वरून नोंदणी केली.")
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise taken
+    return login_response(u, response)
 
 
 # ---------- shared helpers ----------
@@ -529,7 +638,7 @@ def paid_of(db, a):
 
 
 def balance(db, barber_id, customer_id):
-    billed = db.query(func.coalesce(func.sum(Appointment.total), 0)).filter_by(barber_id=barber_id, customer_id=customer_id, status="completed").scalar()
+    billed = db.query(func.coalesce(func.sum(Appointment.total), 0)).filter_by(barber_id=barber_id, customer_id=customer_id, status="completed").filter(Appointment.pay_pending.isnot(True)).scalar()
     paid = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter_by(barber_id=barber_id, customer_id=customer_id).scalar()
     return int(billed or 0) - int(paid or 0)
 
@@ -602,7 +711,9 @@ def refresh_delays(db, bar):  # tell customers when their expected time moves by
 def earliest_free(db, bar, a):  # an earlier slot today that is free right now (e.g. after a service finished early)
     today = now().date().isoformat()
     held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=bar.id, slot_date=today) if h.appointment_id != a.id}
-    ts, n, cur = slot_times(), max(1, math.ceil((a.duration_min or SLOT_MIN) / SLOT_MIN)), now().strftime("%H:%M")
+    ts, n, cur = slot_times(bar, now().date()), max(1, math.ceil((a.duration_min or SLOT_MIN) / SLOT_MIN)), now().strftime("%H:%M")
+    if not bar.shop_open:
+        return None
     cutoff = hhmm(a.slot_time) - 10
     for i, t in enumerate(ts):
         if hhmm(t) > cutoff:
@@ -622,23 +733,29 @@ def slot_item(db, bar, a, etas, busy):
     return d
 
 
+def queue_key(a):  # customers the shop could not serve go first, then by booking order
+    return (not a.priority, a.id)
+
+
 def queue_info(db, a):  # position in the queue and minutes of work ahead
-    ahead = db.query(Appointment).filter(Appointment.barber_id == a.barber_id, Appointment.kind == "queue",
-                                         Appointment.status == "booked", Appointment.id < a.id).all()
+    ahead = [x for x in db.query(Appointment).filter(Appointment.barber_id == a.barber_id, Appointment.kind == "queue", Appointment.status == "booked")
+             if queue_key(x) < queue_key(a)]
     return len(ahead) + 1, current_remaining(db, a.barber_id) + lunch_left(db.get(User, a.barber_id)) + sum(x.duration_min or 0 for x in ahead)
 
 
 def appt_out(db, a, customer=False, barber=False, etas=None):
-    total, paid = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0)
+    total, paid, pending = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0), bool(a.pay_pending)
     d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[i["name"] for i in items_of(a)], lines=items_of(a),
-             total=total, duration=a.duration_min or 0, paid=paid, due=(total - paid) if a.status == "completed" else 0,
+             total=total, duration=a.duration_min or 0, paid=paid, due=(total - paid) if a.status == "completed" and not pending else 0,
+             priority=bool(a.priority), pay_pending=pending,
              taken=a.taken_min, elapsed=elapsed_sec(a) if a.status == "in_progress" else 0,
              reason=a.cancel_reason, when=fmt_dt(a.completed_at or a.created_at))
     if a.kind == "queue" and a.status == "booked":
         d["pos"], d["wait"] = queue_info(db, a)
     if a.kind == "slot" and a.status == "booked" and a.slot_date:
         st, n = slot_dt(a), now()
-        d["can_start"], d["starts_in"] = n >= st - timedelta(minutes=START_EARLY), max(0, int((st - n).total_seconds() // 60))
+        d["can_start"], d["starts_in"] = bool(a.priority) or n >= st - timedelta(minutes=START_EARLY), max(0, int((st - n).total_seconds() // 60))
+        d["missed"] = st < n - timedelta(minutes=LATE_GRACE) and not db.get(User, a.barber_id).shop_open
         eta = (etas or {}).get(a.id)
         if eta:
             d["eta"], d["delay"] = eta.strftime("%H:%M"), max(0, int((eta - st).total_seconds() // 60))
@@ -669,95 +786,130 @@ def cancel_booked(db, u):
 # ---------- people management: admin -> barbers, barber -> own customers ----------
 def my_customer(db, barber, cid):
     c = db.query(User).filter(User.role == "customer", User.id == cid).first()
-    dealt = db.query(Appointment.id).filter_by(barber_id=barber.id, customer_id=cid).first()
-    if not c or not (c.created_by == barber.id or dealt):
+    if not c or not db.get(Link, (barber.id, cid)):
         raise HTTPException(404, "सापडले नाही")
     return c
 
 
-def mount_people(prefix, role, guard, own_only):
-    def find(db, who, pid):
-        q = db.query(User).filter(User.role == role, User.id == pid)
-        if own_only:
-            q = q.filter(User.created_by == who.id)
-        p = q.first()
-        if not p:
-            raise HTTPException(404, "सापडले नाही")
-        return p
+def admin_barber(db, pid):
+    p = db.query(User).filter(User.role == "barber", User.id == pid).first()
+    if not p:
+        raise HTTPException(404, "सापडले नाही")
+    return p
 
-    def save(db):
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            raise HTTPException(400, "हे वापरकर्ता नाव आधीच वापरात आहे")
 
-    @app.get(prefix)
-    def list_(who=Depends(guard), db=Depends(get_db)):
-        q = db.query(User).filter(User.role == role)
-        if own_only:  # customers this barber added, plus anyone who has booked with this barber
-            dealt = db.query(Appointment.customer_id).filter(Appointment.barber_id == who.id)
-            q = q.filter((User.created_by == who.id) | User.id.in_(dealt))
-        out = []
-        for p in q.order_by(User.name):
-            d = person(p)
-            if own_only:
-                d.update(own=p.created_by == who.id, balance=balance(db, who.id, p.id),
-                         visits=db.query(Appointment).filter_by(barber_id=who.id, customer_id=p.id, status="completed").count())
-            out.append(d)
-        return out
-
-    @app.post(prefix)
-    def add(b: PersonIn, who=Depends(guard), db=Depends(get_db)):
-        p = User(role=role, name=b.name, username=b.username, invite_code=new_code(db), created_by=who.id)
-        db.add(p)
-        save(db)
-        return person(p)
-
-    @app.patch(prefix + "/{pid}")
-    def edit(pid: int, b: PersonEdit, who=Depends(guard), db=Depends(get_db)):
-        p = find(db, who, pid)
-        if b.name is not None:
-            p.name = b.name
-        if b.username is not None:
-            p.username = b.username
-        if b.is_active is not None:
-            p.is_active = b.is_active
-            if not b.is_active:
-                p.is_available = False
-                p.token_version = (p.token_version or 0) + 1
-                cancel_booked(db, p)
-        save(db)
-        return person(p)
-
-    @app.post(prefix + "/{pid}/code")  # new code for unregistered, or password reset for registered
-    def recode(pid: int, who=Depends(guard), db=Depends(get_db)):
-        p = find(db, who, pid)
-        p.password_hash, p.invite_code, p.is_available = None, new_code(db), False
-        p.token_version = (p.token_version or 0) + 1
-        save(db)
-        return person(p)
-
-    @app.delete(prefix + "/{pid}")
-    def remove(pid: int, who=Depends(guard), db=Depends(get_db)):
-        p = find(db, who, pid)
-        ids = [i for (i,) in db.query(Appointment.id).filter((Appointment.customer_id == p.id) | (Appointment.barber_id == p.id))]
-        if ids:
-            db.query(SlotHold).filter(SlotHold.appointment_id.in_(ids)).delete(synchronize_session=False)
-        db.query(Payment).filter((Payment.customer_id == p.id) | (Payment.barber_id == p.id)).delete(synchronize_session=False)
-        db.query(Appointment).filter((Appointment.customer_id == p.id) | (Appointment.barber_id == p.id)).delete(synchronize_session=False)
-        db.query(Notification).filter_by(user_id=p.id).delete(synchronize_session=False)
-        db.query(PayClaim).filter((PayClaim.customer_id == p.id) | (PayClaim.barber_id == p.id)).delete(synchronize_session=False)
-        db.query(BarberQR).filter_by(barber_id=p.id).delete(synchronize_session=False)
-        db.query(Service).filter_by(barber_id=p.id).delete(synchronize_session=False)
-        db.query(User).filter(User.created_by == p.id).update({User.created_by: None}, synchronize_session=False)
-        db.delete(p)
+def save_barber(db):
+    try:
         db.commit()
-        return {"ok": True}
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(400, "हे वापरकर्ता नाव आधीच वापरात आहे")
 
 
-mount_people("/api/admin/barbers", "barber", need("admin"), False)
-mount_people("/api/barber/customers", "customer", need("barber"), True)
+def delete_user(db, p):
+    ids = [i for (i,) in db.query(Appointment.id).filter((Appointment.customer_id == p.id) | (Appointment.barber_id == p.id))]
+    if ids:
+        db.query(SlotHold).filter(SlotHold.appointment_id.in_(ids)).delete(synchronize_session=False)
+    db.query(Payment).filter((Payment.customer_id == p.id) | (Payment.barber_id == p.id)).delete(synchronize_session=False)
+    db.query(Appointment).filter((Appointment.customer_id == p.id) | (Appointment.barber_id == p.id)).delete(synchronize_session=False)
+    db.query(Notification).filter_by(user_id=p.id).delete(synchronize_session=False)
+    db.query(PayClaim).filter((PayClaim.customer_id == p.id) | (PayClaim.barber_id == p.id)).delete(synchronize_session=False)
+    db.query(Link).filter((Link.customer_id == p.id) | (Link.barber_id == p.id)).delete(synchronize_session=False)
+    db.query(BarberQR).filter_by(barber_id=p.id).delete(synchronize_session=False)
+    db.query(Service).filter_by(barber_id=p.id).delete(synchronize_session=False)
+    db.query(User).filter(User.created_by == p.id).update({User.created_by: None}, synchronize_session=False)
+    db.delete(p)
+
+
+def set_active(db, p, active):
+    p.is_active = active
+    if not active:
+        p.is_available = p.shop_open = False
+        p.token_version = (p.token_version or 0) + 1
+        cancel_booked(db, p)
+
+
+@app.get("/api/admin/barbers")
+def list_barbers(who=Depends(need("admin")), db=Depends(get_db)):
+    return [person(p) for p in db.query(User).filter(User.role == "barber").order_by(User.name)]
+
+
+@app.post("/api/admin/barbers")
+def add_barber(b: PersonIn, who=Depends(need("admin")), db=Depends(get_db)):
+    p = User(role="barber", name=b.name, username=b.username, invite_code=new_code(db), created_by=who.id)
+    db.add(p)
+    save_barber(db)
+    return person(p)
+
+
+@app.patch("/api/admin/barbers/{pid}")
+def edit_barber(pid: int, b: PersonEdit, who=Depends(need("admin")), db=Depends(get_db)):
+    p = admin_barber(db, pid)
+    if b.name is not None:
+        p.name = b.name
+    if b.username is not None:
+        p.username = b.username
+    if b.is_active is not None:
+        set_active(db, p, b.is_active)
+    save_barber(db)
+    return person(p)
+
+
+@app.post("/api/admin/barbers/{pid}/code")  # new code for unregistered, or password reset for registered
+def recode_barber(pid: int, who=Depends(need("admin")), db=Depends(get_db)):
+    p = admin_barber(db, pid)
+    p.password_hash, p.invite_code, p.is_available, p.shop_open = None, new_code(db), False, False
+    p.token_version = (p.token_version or 0) + 1
+    save_barber(db)
+    return person(p)
+
+
+@app.delete("/api/admin/barbers/{pid}")
+def remove_barber(pid: int, who=Depends(need("admin")), db=Depends(get_db)):
+    delete_user(db, admin_barber(db, pid))
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/barber/customers")
+def list_customers(who=Depends(need("barber")), db=Depends(get_db)):
+    ids = db.query(Link.customer_id).filter(Link.barber_id == who.id)
+    return [dict(person(p), balance=balance(db, who.id, p.id), visits=db.query(Appointment).filter_by(barber_id=who.id, customer_id=p.id, status="completed").count(),
+                 shared=db.query(Link).filter_by(customer_id=p.id).count() > 1)
+            for p in db.query(User).filter(User.role == "customer", User.id.in_(ids)).order_by(User.name)]
+
+
+def own_only_customer(db, barber, cid):  # account changes: only while no other barber shares this customer
+    c = my_customer(db, barber, cid)
+    if db.query(Link).filter(Link.customer_id == cid, Link.barber_id != barber.id).first():
+        raise HTTPException(400, "हा ग्राहक इतर न्हाव्यांकडेही आहे, त्यामुळे खाते येथून बदलता येत नाही")
+    return c
+
+
+@app.patch("/api/barber/customers/{cid}")  # name, mobile, a new password (forgotten) or active / inactive
+def edit_customer(cid: int, b: CustomerEdit, u=Depends(need("barber")), db=Depends(get_db)):
+    c = own_only_customer(db, u, cid)
+    if b.name is not None:
+        c.name = b.name
+    if b.mobile is not None and b.mobile != c.mobile:
+        if db.query(User).filter(User.mobile == b.mobile, User.id != c.id).first():
+            raise HTTPException(400, "हा मोबाईल नंबर आधीच दुसऱ्या खात्याशी जोडलेला आहे")
+        c.mobile = b.mobile
+    if b.password is not None:
+        if not c.mobile:
+            raise HTTPException(400, "आधी ग्राहकाचा मोबाईल नंबर टाका")
+        c.password_hash, c.invite_code, c.token_version = hash_pw(b.password), None, (c.token_version or 0) + 1
+    if b.is_active is not None:
+        set_active(db, c, b.is_active)
+    db.commit()
+    return person(c)
+
+
+@app.delete("/api/barber/customers/{cid}")
+def remove_customer(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    delete_user(db, own_only_customer(db, u, cid))
+    db.commit()
+    return {"ok": True}
 
 
 @app.put("/api/barber/lunch")
@@ -772,13 +924,15 @@ def set_lunch(b: LunchIn, u=Depends(need("barber")), db=Depends(get_db)):
         if hhmm(b.end) - hhmm(b.start) > 240:
             raise HTTPException(400, "जेवणाची वेळ ४ तासांपेक्षा जास्त नको")
         u.lunch_start, u.lunch_end = b.start, b.end
-    conflicts = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot") if any(in_lunch(u, x) for x in (span(a.slot_time, a.duration_min) or [])))
+    conflicts = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot") if any(in_lunch(u, x) for x in (span(slot_times(u), a.slot_time, a.duration_min) or [])))
     db.commit()
     return dict(person(u), conflicts=conflicts)
 
 
 @app.patch("/api/barber/availability")
 def availability(b: AvailIn, u=Depends(need("barber")), db=Depends(get_db)):
+    if b.is_available and not u.shop_open:
+        raise HTTPException(400, "आधी दुकान उघडा")
     u.is_available = b.is_available
     db.commit()
     return person(u)
@@ -830,31 +984,68 @@ def del_service(sid: int, u=Depends(need("barber")), db=Depends(get_db)):
 
 
 # ---------- slots (a booking blocks as many consecutive slots as its services need) ----------
-def slot_times():
-    t, end, out = datetime.strptime(OPEN_AT, "%H:%M"), datetime.strptime(CLOSE_AT, "%H:%M"), []
-    while t < end:
-        out.append(t.strftime("%H:%M"))
-        t += timedelta(minutes=SLOT_MIN)
-    return out
+def slot_times(bar=None, day=None):
+    """Slot start times for one barber on one date. Today's grid follows the real opening: opening early adds earlier slots."""
+    o, c = hours(bar)
+    start, end = hhmm(o), hhmm(c)
+    if bar and day and bar.opened_on == day.isoformat() and bar.opened_at:
+        while start - SLOT_MIN >= hhmm(bar.opened_at):
+            start -= SLOT_MIN
+    return [f"{m // 60:02d}:{m % 60:02d}" for m in range(start, end, SLOT_MIN)]
 
 
-def span(start, minutes):
-    ts, n = slot_times(), max(1, math.ceil((minutes or 1) / SLOT_MIN))
+def span(ts, start, minutes):
+    n = max(1, math.ceil((minutes or 1) / SLOT_MIN))
     if start not in ts:
         return None
     s = ts[ts.index(start):][:n]
     return s if len(s) == n else None
 
 
-def check_when(d, t, minutes, bar=None):
+def minute_now():
+    n = now()
+    return n.hour * 60 + n.minute
+
+
+def committed_minutes(db, bar):  # work already promised for the rest of today
+    today = now().date().isoformat()
+    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
+    later = sum(a.duration_min or 0 for a in rows if a.kind == "queue" or a.slot_date == today)
+    return current_remaining(db, bar.id) + lunch_left(bar) + later
+
+
+def day_full(db, bar):
+    """The service running now is (with anything already booked) the last that fits before closing."""
+    if not bar.shop_open or not db.query(Appointment.id).filter_by(barber_id=bar.id, status="in_progress").first():
+        return False
+    shortest = db.query(func.min(Service.duration_min)).filter(Service.barber_id == bar.id, Service.is_active == True, Service.price > 0).scalar() or SLOT_MIN  # noqa: E712
+    return minute_now() + committed_minutes(db, bar) + shortest > hhmm(hours(bar)[1])
+
+
+def today_blocked(db, bar):  # why nothing more can be booked for today (None = bookable)
+    today = now().date().isoformat()
+    if not bar.shop_open:
+        if bar.closed_on == today or minute_now() >= hhmm(hours(bar)[1]):
+            return "आज दुकान बंद आहे"
+        return None  # not opened yet: later times today can still be reserved
+    if not bar.is_available:
+        return "हे न्हावी सध्या उपलब्ध नाहीत"
+    if day_full(db, bar):
+        return "आजची शेवटची सेवा सुरू आहे, आज आणखी बुकिंग होणार नाही"
+    return None
+
+
+def check_when(db, d, t, minutes, bar):
     today = now().date()
     try:
         dd = date.fromisoformat(d or "")
     except ValueError:
         raise HTTPException(400, "तारीख चुकीची आहे")
-    s = span(t or "", minutes)
+    s = span(slot_times(bar, dd), t or "", minutes)
     if not today <= dd <= today + timedelta(days=6) or not s or (dd == today and t <= now().strftime("%H:%M")):
         raise HTTPException(400, "ही वेळ निवडता येणार नाही")
+    if dd == today and not bar.shop_open and today_blocked(db, bar):
+        raise HTTPException(400, "आज दुकान बंद आहे, दुसरा दिवस निवडा")
     if any(in_lunch(bar, x) for x in s):
         raise HTTPException(400, "ही वेळ न्हाव्यांच्या जेवणाच्या वेळेत येते, दुसरी वेळ निवडा")
     return dd.isoformat(), s
@@ -865,7 +1056,7 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
           exclude: Optional[int] = None, u=Depends(current_user), db=Depends(get_db)):
     if u.role == "barber":
         barber_id = u.id
-    elif u.role != "customer" or not barber_id:
+    elif u.role != "customer" or not barber_id or not db.get(Link, (barber_id, u.id)):
         raise HTTPException(403, "परवानगी नाही")
     today = now().date()
     dates = [(today + timedelta(days=i)).isoformat() for i in range(7)]
@@ -874,14 +1065,19 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
         raise HTTPException(400, "तारीख चुकीची आहे")
     bar = db.get(User, barber_id)
     held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=barber_id, slot_date=d) if h.appointment_id != exclude}
-    cur, ts, n, out = now().strftime("%H:%M"), slot_times(), max(1, math.ceil(duration / SLOT_MIN)), []
+    cur, ts, n, out = now().strftime("%H:%M"), slot_times(bar, date.fromisoformat(d)), max(1, math.ceil(duration / SLOT_MIN)), []
     run = db.query(Appointment).filter_by(barber_id=barber_id, status="in_progress").first() if d == dates[0] else None
     busy_until = (now() + timedelta(minutes=current_remaining(db, barber_id))).strftime("%H:%M") if run else "00:00"  # a long-running service blocks slots until it ends
+    note = None
+    if d == dates[0]:  # the barber may still move bookings within today; customers follow the shop's state
+        note = today_blocked(db, bar) if u.role == "customer" or not bar.shop_open else None
     for i, t in enumerate(ts):
+        if d == dates[0] and t <= cur:
+            continue  # past times are not listed
         s = ts[i:i + n]
-        free = len(s) == n and not any(x in held for x in s) and not any(in_lunch(bar, x) for x in s) and not (d == dates[0] and (t <= cur or t < busy_until))
+        free = not note and len(s) == n and not any(x in held for x in s) and not any(in_lunch(bar, x) for x in s) and t >= busy_until
         out.append(dict(time=t, free=free, lunch=in_lunch(bar, t)))
-    return dict(dates=dates, date=d, slots=out, lunch=[bar.lunch_start, bar.lunch_end] if bar and bar.lunch_start and bar.lunch_end else None)
+    return dict(dates=dates, date=d, slots=out, note=note, lunch=[bar.lunch_start, bar.lunch_end] if bar and bar.lunch_start and bar.lunch_end else None)
 
 
 def hold(db, a, d, s):
@@ -890,15 +1086,179 @@ def hold(db, a, d, s):
     a.slot_date, a.slot_time = d, s[0]
 
 
+# ---------- shop open / close ----------
+def mark_missed(db, bar, appts):
+    for a in appts:
+        if not a.priority:
+            a.priority = True
+            notify(db, a.customer_id, "तुम्हाला पहिले प्राधान्य", f"{bar.name} यांचे दुकान तुमच्या भेटीच्या वेळी उघडे नव्हते. भेट रद्द झालेली नाही: दुकान पुन्हा उघडताच तुम्हाला सर्वप्रथम वेळ मिळेल.", "reschedule")
+
+
+def close_shop(db, bar, at, auto):
+    """Close at time `at`: the accepted service is completed, waiting customers keep first place for next time."""
+    for a in db.query(Appointment).filter_by(barber_id=bar.id, status="in_progress").all():
+        a.status, a.completed_at, a.pay_pending = "completed", at, True
+        a.taken_min = max(1, round((at - a.started_at).total_seconds() / 60)) if a.started_at else None
+        release(db, a)
+        notify(db, a.customer_id, "सेवा पूर्ण झाली", f"दुकान बंद होताना {bar.name} यांच्याकडील तुमची सेवा पूर्ण नोंदवली. एकूण ₹{a.total or 0}.", "done")
+        notify(db, bar.id, "पेमेंट नोंदवा", f"दुकान बंद झाल्याने सेवा आपोआप पूर्ण झाली (₹{a.total or 0}). 'आज' पानावर पेमेंट नोंदवा.", "payment")
+    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
+    day = at.date().isoformat()
+    mark_missed(db, bar, [a for a in rows if a.kind == "queue" or a.slot_date < day or (auto and a.slot_date == day)])
+    if not auto:
+        for a in rows:
+            if a.kind == "slot" and a.slot_date == day and not a.priority:
+                notify(db, a.customer_id, "दुकान सध्या बंद आहे", f"{bar.name} यांनी दुकान बंद केले आहे. तुमची भेट रद्द नाही: वेळेपर्यंत दुकान न उघडल्यास पुढच्या वेळी तुम्हाला पहिले प्राधान्य मिळेल.", "delay")
+    bar.shop_open, bar.is_available, bar.closed_on = False, False, day
+
+
+_sweep_lock, _swept = threading.Lock(), 0.0
+
+
+def sweep(force=False):
+    """Close shops whose closing time has passed and give priority to bookings that the day ran out on."""
+    global _swept
+    if not force and time.monotonic() - _swept < 5:
+        return
+    with _sweep_lock:
+        _swept = time.monotonic()
+        with SessionLocal() as db:
+            n = now()
+            for bar in db.query(User).filter(User.role == "barber").all():
+                if bar.shop_open:
+                    end = close_dt(bar, date.fromisoformat(bar.opened_on) if bar.opened_on else n.date())
+                    if n >= end:
+                        close_shop(db, bar, end, True)
+                        db.flush()
+                late = []
+                for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot",
+                                                      Appointment.priority.isnot(True), Appointment.slot_date <= n.date().isoformat()):
+                    if a.slot_date < n.date().isoformat() or n >= close_dt(bar, n.date()):
+                        late.append(a)
+                if not bar.shop_open:
+                    mark_missed(db, bar, late)
+            db.commit()
+
+
+def place(db, bar, a, day, from_min):
+    """Give `a` the first free time at or after (day, from_min); returns False if nothing is free for two weeks."""
+    for k in range(15):
+        d = day + timedelta(days=k)
+        ds = d.isoformat()
+        held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=bar.id, slot_date=ds)}
+        ts = slot_times(bar, d)
+        for t in ts:
+            if k == 0 and hhmm(t) < from_min:
+                continue
+            s = span(ts, t, a.duration_min)
+            if s and not any(x in held or in_lunch(bar, x) for x in s):
+                hold(db, a, ds, s)
+                db.flush()
+                return True
+    return False
+
+
+def reschedule_on_open(db, bar):
+    """The shop has just opened: missed customers get the earliest times, later bookings shift only if they must."""
+    n, today = now(), now().date()
+    ts_today = today.isoformat()
+    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
+    slot_rows = sorted((a for a in rows if a.kind == "slot"), key=lambda a: (a.slot_date, a.slot_time, a.id))
+    missed = [a for a in slot_rows if a.priority or a.slot_date < ts_today or (a.slot_date == ts_today and slot_dt(a) < n - timedelta(minutes=LATE_GRACE))]
+    if not missed:
+        return 0
+    others = [a for a in slot_rows if a not in missed and a.slot_date == ts_today]
+    old = {a.id: (a.slot_date, a.slot_time) for a in missed + others}
+    for a in missed + others:
+        release(db, a)
+    db.flush()
+    cursor = minute_now() - LATE_GRACE + current_remaining(db, bar.id) + sum(a.duration_min or 0 for a in rows if a.kind == "queue" and a.priority)
+    cursor = max(cursor, minute_now() - LATE_GRACE)
+    for a in missed:
+        a.priority, a.delay_notified = True, 0
+        if place(db, bar, a, today, cursor) and a.slot_date == ts_today:
+            cursor = hhmm(a.slot_time) + math.ceil((a.duration_min or SLOT_MIN) / SLOT_MIN) * SLOT_MIN
+    for a in others:
+        place(db, bar, a, today, hhmm(old[a.id][1]))
+        if a.slot_date != ts_today:
+            a.priority = True
+    moved = 0
+    for a in missed + others:
+        if (a.slot_date, a.slot_time) != old[a.id]:
+            moved += 1
+            why = "दुकान बंद असल्याने तुम्हाला पहिले प्राधान्य दिले आहे" if a in missed else "आधी न मिळालेल्या ग्राहकांना प्राधान्य दिल्याने"
+            notify(db, a.customer_id, "तुमची नवीन वेळ", f"{why}. {bar.name} यांच्याकडे तुमची नवीन वेळ: {fmt_slot(a.slot_date, a.slot_time)} (आधी {fmt_slot(*old[a.id])}). जमत नसल्यास भेट रद्द करा.", "reschedule")
+    return moved
+
+
+@app.post("/api/barber/shop/open")
+def shop_open_(u=Depends(need("barber")), db=Depends(get_db)):
+    n = now()
+    if u.shop_open:
+        return dict(person(u), moved=0)
+    if n >= close_dt(u, n.date()):
+        raise HTTPException(400, "आजची दुकान बंद होण्याची वेळ झाली आहे. आधी बंद होण्याची वेळ बदला")
+    if u.opened_on != n.date().isoformat():
+        u.opened_on, u.opened_at = n.date().isoformat(), n.strftime("%H:%M")
+    u.shop_open, u.is_available, u.closed_on = True, True, None
+    db.flush()
+    moved = reschedule_on_open(db, u)
+    db.commit()
+    return dict(person(u), moved=moved)
+
+
+@app.post("/api/barber/shop/close")  # also used for "closed today" when the shop was never opened
+def shop_close_(u=Depends(need("barber")), db=Depends(get_db)):
+    close_shop(db, u, now(), False)
+    db.commit()
+    return person(u)
+
+
+@app.put("/api/barber/shop/hours")
+def shop_hours(b: HoursIn, u=Depends(need("barber")), db=Depends(get_db)):
+    _hm(b.open), _hm(b.close)
+    if not all(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", x) for x in (b.open, b.close)):
+        raise HTTPException(400, "वेळ HH:MM स्वरूपात असावी")
+    if hhmm(b.close) - hhmm(b.open) < SLOT_MIN:
+        raise HTTPException(400, "बंद होण्याची वेळ उघडण्याच्या वेळेनंतरची असावी")
+    if u.shop_open and hhmm(b.close) <= minute_now():
+        raise HTTPException(400, "दुकान आत्ताच बंद करायचे असल्यास 'दुकान बंद करा' दाबा")
+    u.open_time, u.close_time = b.open, b.close
+    today = now().date().isoformat()
+    outside = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot")
+                  if a.slot_date >= today and not b.open <= a.slot_time < b.close)
+    db.commit()
+    sweep(True)
+    db.refresh(u)
+    return dict(person(u), conflicts=outside)
+
+
+@app.get("/api/barber/join-qr")
+def join_qr(request: Request, u=Depends(need("barber")), db=Depends(get_db)):
+    import segno
+    if not u.join_code:
+        u.join_code = "".join(secrets.choice(ALPHABET) for _ in range(10))
+        db.commit()
+    base = os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    if not base:
+        base = f"{request.headers.get('x-forwarded-proto', request.url.scheme)}://{request.headers.get('host')}"
+    url = f"{base.rstrip('/')}/join/{u.join_code}"
+    buf = BytesIO()
+    segno.make(url, error="m").save(buf, kind="png", scale=12, border=4)
+    return dict(url=url, image="data:image/png;base64," + base64.b64encode(buf.getvalue()).decode())
+
+
 # ---------- appointments ----------
 @app.get("/api/barbers")
 def barbers(u=Depends(need("customer")), db=Depends(get_db)):
     out = []
-    for b in db.query(User).filter(User.role == "barber", User.is_active == True, User.password_hash.isnot(None)).order_by(User.name):  # noqa: E712
+    mine_ids = db.query(Link.barber_id).filter(Link.customer_id == u.id)
+    for b in db.query(User).filter(User.role == "barber", User.id.in_(mine_ids), User.is_active == True, User.password_hash.isnot(None)).order_by(User.name):  # noqa: E712
         q = db.query(Appointment).filter_by(barber_id=b.id, kind="queue", status="booked").all()
         wait = current_remaining(db, b.id) + lunch_left(b) + sum(x.duration_min or 0 for x in q)
         n = db.query(Service).filter(Service.barber_id == b.id, Service.is_active == True, Service.price > 0).count()  # noqa: E712
-        out.append(dict(id=b.id, name=b.name, is_available=b.is_available, queue=len(q), wait=wait, services=n, lunch_start=b.lunch_start, lunch_end=b.lunch_end, on_lunch=lunch_left(b) > 0))
+        blocked = today_blocked(db, b)
+        out.append(dict(**shop_info(b), id=b.id, name=b.name, is_available=bool(b.shop_open and not blocked), full=day_full(db, b), today_note=blocked, queue=len(q), wait=wait, services=n, lunch_start=b.lunch_start, lunch_end=b.lunch_end, on_lunch=lunch_left(b) > 0))
     return out
 
 
@@ -910,10 +1270,16 @@ def barber_services(bid: int, u=Depends(need("customer")), db=Depends(get_db)):
 @app.post("/api/appointments")
 def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     bar = db.get(User, b.barber_id)
-    if not bar or bar.role != "barber" or not bar.is_active or not bar.password_hash:
+    if not bar or bar.role != "barber" or not bar.is_active or not bar.password_hash or not db.get(Link, (bar.id, u.id)):
         raise HTTPException(404, "न्हावी सापडले नाहीत")
-    if not bar.is_available:
-        raise HTTPException(400, "हे न्हावी सध्या उपलब्ध नाहीत")
+    blocked = today_blocked(db, bar)
+    if b.kind == "queue":
+        if blocked or not bar.shop_open:
+            raise HTTPException(400, blocked or "दुकान अजून उघडलेले नाही. वेळ आरक्षित करा")
+        if minute_now() + committed_minutes(db, bar) >= hhmm(hours(bar)[1]):
+            raise HTTPException(400, "आज दुकान बंद होण्यापूर्वी तुमचा क्रमांक येणार नाही. दुसऱ्या दिवसाची वेळ आरक्षित करा")
+    elif b.date == now().date().isoformat() and blocked:
+        raise HTTPException(400, blocked)
     if db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(ACTIVE)).first():
         raise HTTPException(400, "तुमची एक भेट आधीच आरक्षित आहे. नवीन बुकिंगसाठी आधी ती रद्द करा")
     ids = set(b.service_ids)
@@ -924,7 +1290,7 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     a = Appointment(customer_id=u.id, barber_id=bar.id, kind=b.kind, items=json.dumps(items, ensure_ascii=False),
                     total=sum(s.price for s in sv), duration_min=sum(s.duration_min for s in sv))
     if b.kind == "slot":
-        d, s = check_when(b.date, b.time, a.duration_min, bar)
+        d, s = check_when(db, b.date, b.time, a.duration_min, bar)
     db.add(a)
     db.flush()
     if b.kind == "slot":
@@ -966,7 +1332,7 @@ def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
     allrows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status.in_(ACTIVE)).all()
     rows = [a for a in allrows if a.status == "booked"]
     run_ = [a for a in allrows if a.status == "in_progress"]
-    q = sorted((a for a in rows if a.kind == "queue"), key=lambda a: a.id)
+    q = sorted((a for a in rows if a.kind == "queue"), key=queue_key)
     s = sorted((a for a in rows if a.kind == "slot"), key=lambda a: (a.slot_date, a.slot_time))
     start = datetime.combine(now().date(), datetime.min.time())
     done = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.completed_at >= start).all()
@@ -974,12 +1340,13 @@ def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
     refresh_delays(db, u)
     etas, busy = barber_etas(db, u), bool(run_)
     claims = [claim_out(db, c, customer=True) for c in db.query(PayClaim).filter_by(barber_id=u.id, status="pending").order_by(PayClaim.id)]
-    return dict(claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
+    unbilled = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.pay_pending == True).order_by(Appointment.id)  # noqa: E712
+    return dict(shop=shop_info(u), available=bool(u.is_available), full=day_full(db, u), unbilled=[appt_out(db, a, customer=True) for a in unbilled], claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
                 summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)))
 
 
 def outstanding(db, bid):
-    billed = db.query(func.coalesce(func.sum(Appointment.total), 0)).filter_by(barber_id=bid, status="completed").scalar()
+    billed = db.query(func.coalesce(func.sum(Appointment.total), 0)).filter_by(barber_id=bid, status="completed").filter(Appointment.pay_pending.isnot(True)).scalar()
     paid = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter_by(barber_id=bid).scalar()
     return max(0, int(billed or 0) - int(paid or 0))
 
@@ -1020,9 +1387,9 @@ def settle(cid: int, b: PayIn, u=Depends(need("barber")), db=Depends(get_db)):
 
 @app.get("/api/barber/udhari")
 def udhari(u=Depends(need("barber")), db=Depends(get_db)):
-    dealt = db.query(Appointment.customer_id).filter(Appointment.barber_id == u.id)
+    ids = db.query(Link.customer_id).filter(Link.barber_id == u.id)
     rows = []
-    for c in db.query(User).filter(User.role == "customer", (User.created_by == u.id) | User.id.in_(dealt)):
+    for c in db.query(User).filter(User.role == "customer", User.id.in_(ids)):
         last = db.query(func.max(Appointment.completed_at)).filter_by(barber_id=u.id, customer_id=c.id, status="completed").scalar()
         rows.append(dict(id=c.id, name=c.name, mobile=c.mobile, balance=balance(db, u.id, c.id), last=fmt_dt(last) if last else None))
     rows.sort(key=lambda r: (-r["balance"], r["name"]))
@@ -1067,13 +1434,13 @@ def move_booking(db, u, aid, b, early):
     a = own_booking(db, u, aid)
     if a.status != "booked":
         raise HTTPException(400, "सुरू झालेल्या सेवेची वेळ बदलता येत नाही")
-    d, s = check_when(b.date, b.time, a.duration_min, u)
+    d, s = check_when(db, b.date, b.time, a.duration_min, u)
     if early and a.kind == "slot" and datetime.combine(date.fromisoformat(d), dtime.fromisoformat(s[0])) >= slot_dt(a):
         raise HTTPException(400, "नवीन वेळ सध्याच्या वेळेपेक्षा आधीची असावी")
     old = fmt_slot(a.slot_date, a.slot_time) if a.kind == "slot" else "रांग"
     release(db, a)  # the old slot is free the moment the booking moves
     db.flush()
-    a.kind, a.delay_notified = "slot", 0
+    a.kind, a.delay_notified, a.priority = "slot", 0, False
     hold(db, a, d, s)
     reason = (b.reason or "").strip()
     if early:
@@ -1117,11 +1484,13 @@ def start(aid: int, u=Depends(need("barber")), db=Depends(get_db)):
     a = own_booking(db, u, aid)
     if a.barber_id != u.id or a.status != "booked":
         raise HTTPException(400, "ही भेट आधीच सुरू झाली आहे")
+    if not u.shop_open or now() >= close_dt(u, now().date()):
+        raise HTTPException(400, "आधी दुकान उघडा")
     if db.query(Appointment).filter_by(barber_id=u.id, status="in_progress").first():
         raise HTTPException(400, "आधी सुरू असलेली सेवा पूर्ण करा")
-    if a.kind == "slot" and now() < slot_dt(a) - timedelta(minutes=START_EARLY):
+    if a.kind == "slot" and not a.priority and now() < slot_dt(a) - timedelta(minutes=START_EARLY):
         raise HTTPException(400, f"ही भेट {fmt_slot(a.slot_date, a.slot_time)} ची आहे. आधी सुरू करायची असल्यास प्रथम 'आधी घ्या' / 'वेळ बदला' ने आधीची वेळ द्या.")
-    a.status, a.started_at = "in_progress", now()
+    a.status, a.started_at, a.priority = "in_progress", now(), False
     notify(db, a.customer_id, "तुमची सेवा सुरू झाली", f"{u.name} यांनी तुमची भेट स्वीकारली आणि सेवा सुरू केली.", "start")
     db.commit()
     refresh_delays(db, u)
@@ -1130,15 +1499,22 @@ def start(aid: int, u=Depends(need("barber")), db=Depends(get_db)):
 
 @app.post("/api/appointments/{aid}/complete")
 def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_db)):
-    a = own_booking(db, u, aid)
-    if a.status != "in_progress":
+    a = db.get(Appointment, aid)
+    if a and a.barber_id == u.id and a.status == "completed" and a.pay_pending:
+        unbilled = True  # closed automatically: now the barber records the money
+    else:
+        a, unbilled = own_booking(db, u, aid), False
+    if not unbilled and a.status != "in_progress":
         raise HTTPException(400, "आधी 'स्वीकारा व सुरू करा' दाबा")
     total = a.total or 0
     if b.paid > total:
         raise HTTPException(400, "भरलेली रक्कम बिलापेक्षा जास्त असू शकत नाही")
-    a.status, a.completed_at = "completed", now()
-    a.taken_min = max(1, round((a.completed_at - a.started_at).total_seconds() / 60)) if a.started_at else None
-    release(db, a)
+    if unbilled:
+        a.pay_pending = False
+    else:
+        a.status, a.completed_at = "completed", now()
+        a.taken_min = max(1, round((a.completed_at - a.started_at).total_seconds() / 60)) if a.started_at else None
+        release(db, a)
     if b.paid:
         db.add(Payment(barber_id=u.id, customer_id=a.customer_id, appointment_id=a.id, amount=b.paid, method=b.method))
     due = total - b.paid
