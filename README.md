@@ -1,6 +1,6 @@
 # Raj Faded Studio — Marathi salon booking PWA (FastAPI + Postgres/Supabase)
 
-UI is Marathi only. Roles: admin, barber (न्हावी), customer (ग्राहक).
+The app is in Marathi and English: the **English / मराठी** button switches it, and each device remembers the choice (Marathi by default). Screen text is written as `L("मराठी", "English")` in `static/app.js` and `app/main.py`; add both when you add text. Text people type (names, reasons, custom services) is not translated. Roles: admin, barber (न्हावी), customer (ग्राहक).
 
 ## Run locally
 ```

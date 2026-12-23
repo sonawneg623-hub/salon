@@ -1,5 +1,6 @@
 """सलून बुकिंग — FastAPI backend (admin / barber / customer)."""
 import asyncio, base64, json, math, os, re, secrets, threading, time
+from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dtime
@@ -35,22 +36,50 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_SERVICES = [("केस कापणे", 30), ("दाढी", 15), ("फॅन्सी दाढी", 30), ("स्पा", 45), ("ब्लीच", 30), ("हेअर कलर", 60)]
 MONTHS = ["", "जाने", "फेब्रु", "मार्च", "एप्रि", "मे", "जून", "जुलै", "ऑग", "सप्टें", "ऑक्टो", "नोव्हें", "डिसें"]
 
+MONTHS_EN = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
 
 def now():
     return datetime.now(IST).replace(tzinfo=None)
+
+
+LANG = ContextVar("lang", default="mr")  # set per request from the "lang" cookie (mr | en)
+
+
+def L(mr, en):
+    return en if LANG.get() == "en" else mr
+
+
+# texts that are saved in the database in one language and shown in the reader's language
+STORED = [("केस कापणे", "Haircut"), ("दाढी", "Beard"), ("फॅन्सी दाढी", "Fancy beard"), ("स्पा", "Spa"), ("ब्लीच", "Bleach"), ("हेअर कलर", "Hair colour"),
+          ("खाते निष्क्रिय केले", "Account deactivated"), ("ठरलेल्या वेळेनंतर 15 मिनिटांत सेवा सुरू झाली नाही", "Service did not start within 15 minutes of the booked time"),
+          ("लवकर वेळ मिळाली", "An earlier time opened up"), ("न्हावी उपलब्ध नाहीत", "Barber not available"), ("काही अडचण आली", "Something came up"),
+          ("वेळ जुळत नाही", "Time does not work"), ("दुकान बंद आहे", "Shop is closed"), ("UPI (ग्राहकाने कळवले)", "UPI (reported by customer)")]
+TO_EN = {mr: en for mr, en in STORED}
+TO_MR = {en: mr for mr, en in STORED}
+
+
+def tx(text):
+    return (TO_EN if LANG.get() == "en" else TO_MR).get(text, text)
 
 
 def period(h):
     return "सकाळी" if h < 12 else "दुपारी" if h < 16 else "सायंकाळी" if h < 20 else "रात्री"
 
 
+def clock_text(day, month, h, m):
+    if LANG.get() == "en":
+        return f"{day} {MONTHS_EN[month]}, {h % 12 or 12}:{m:02d} {'AM' if h < 12 else 'PM'}"
+    return f"{day} {MONTHS[month]}, {period(h)} {h % 12 or 12}:{m:02d}"
+
+
 def fmt_dt(dt):
-    return f"{dt.day} {MONTHS[dt.month]}, {period(dt.hour)} {dt.hour % 12 or 12}:{dt.minute:02d}"
+    return clock_text(dt.day, dt.month, dt.hour, dt.minute)
 
 
 def fmt_slot(d, t):
     dd, (h, m) = date.fromisoformat(d), map(int, t.split(":"))
-    return f"{dd.day} {MONTHS[dd.month]}, {period(h)} {h % 12 or 12}:{m:02d}"
+    return clock_text(dd.day, dd.month, h, m)
 
 
 # ---------- database ----------
@@ -159,6 +188,8 @@ class Notification(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     title = Column(String(80), nullable=False)
     body = Column(String(400), nullable=False)
+    title_en = Column(String(80))
+    body_en = Column(String(400))
     kind = Column(String(12), default="info")
     read = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=now)
@@ -192,6 +223,7 @@ ADDED = {  # columns introduced after the first version, so existing databases k
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
                      "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE"},
     "payments": {"note": "VARCHAR(100)"},
+    "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
     "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
               "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
               "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP"},
@@ -261,17 +293,17 @@ def current_user(request: Request, db=Depends(get_db)):
         data = jwt.decode(request.cookies.get("t", ""), SECRET, algorithms=["HS256"])
         uid, tv = int(data["sub"]), int(data.get("tv", 0))
     except Exception:
-        raise HTTPException(401, "कृपया लॉगिन करा")
+        raise HTTPException(401, L("कृपया लॉगिन करा", "Please log in"))
     u = db.get(User, uid)
     if not u or not u.is_active or not u.password_hash or (u.token_version or 0) != tv:
-        raise HTTPException(401, "कृपया लॉगिन करा")
+        raise HTTPException(401, L("कृपया लॉगिन करा", "Please log in"))
     return u
 
 
 def need(role):
     def dep(u=Depends(current_user)):
         if u.role != role:
-            raise HTTPException(403, "परवानगी नाही")
+            raise HTTPException(403, L("परवानगी नाही", "Not allowed"))
         return u
     return dep
 
@@ -287,34 +319,34 @@ def new_code(db):
 def _uname(v):
     v = v.strip().lower()
     if not re.fullmatch(r"[a-z0-9_.]{3,30}", v):
-        raise ValueError("वापरकर्ता नाव ३ ते ३० अक्षरांचे असावे (फक्त a-z, 0-9, _ आणि .)")
+        raise ValueError(L("वापरकर्ता नाव ३ ते ३० अक्षरांचे असावे (फक्त a-z, 0-9, _ आणि .)", "Username must be 3 to 30 characters (only a-z, 0-9, _ and .)"))
     return v
 
 
 def _name(v):
     v = v.strip()
     if not 2 <= len(v) <= 80:
-        raise ValueError("नाव २ ते ८० अक्षरांचे असावे")
+        raise ValueError(L("नाव २ ते ८० अक्षरांचे असावे", "Name must be 2 to 80 characters"))
     return v
 
 
 def _sname(v):
     v = v.strip()
     if not 2 <= len(v) <= 40:
-        raise ValueError("सेवेचे नाव २ ते ४० अक्षरांचे असावे")
+        raise ValueError(L("सेवेचे नाव २ ते ४० अक्षरांचे असावे", "Service name must be 2 to 40 characters"))
     return v
 
 
 def _pw(v):
     if not 6 <= len(v) <= 64:
-        raise ValueError("पासवर्ड ६ ते ६४ अक्षरांचा असावा")
+        raise ValueError(L("पासवर्ड ६ ते ६४ अक्षरांचा असावा", "Password must be 6 to 64 characters"))
     return v
 
 
 def _mobile(v):
     v = re.sub(r"\s", "", v)
     if not re.fullmatch(r"[6-9]\d{9}", v):
-        raise ValueError("१० अंकी वैध भारतीय मोबाईल नंबर टाका")
+        raise ValueError(L("१० अंकी वैध भारतीय मोबाईल नंबर टाका", "Enter a valid 10-digit Indian mobile number"))
     return v
 
 
@@ -422,7 +454,7 @@ VPA = re.compile(r"^[A-Za-z0-9._\-]{2,64}@[A-Za-z][A-Za-z0-9.\-]{1,40}$")
 def _vpa(v):
     v = v.strip()
     if not VPA.match(v):
-        raise ValueError("UPI ID चुकीचा आहे (उदा. name@ybl)")
+        raise ValueError(L("UPI ID चुकीचा आहे (उदा. name@ybl)", "Invalid UPI ID (e.g. name@ybl)"))
     return v
 
 
@@ -444,7 +476,7 @@ class ClaimIn(BaseModel):
 
 def _hm(v):
     if v is not None and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", v):
-        raise ValueError("वेळ HH:MM स्वरूपात असावी")
+        raise ValueError(L("वेळ HH:MM स्वरूपात असावी", "Time must be in HH:MM format"))
     return v
 
 
@@ -515,7 +547,7 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
 
 @app.exception_handler(RequestValidationError)
 async def on_invalid(request, exc):
-    msg = "माहिती चुकीची आहे, कृपया तपासा"
+    msg = L("माहिती चुकीची आहे, कृपया तपासा", "Something in the details is wrong, please check")
     for e in exc.errors():
         m = str(e.get("msg", ""))
         if m.startswith("Value error, "):
@@ -526,6 +558,7 @@ async def on_invalid(request, exc):
 
 @app.middleware("http")
 async def no_stale(request: Request, call_next):
+    LANG.set("en" if request.cookies.get("lang") == "en" else "mr")
     r = await call_next(request)
     if not request.url.path.startswith("/api"):
         r.headers["Cache-Control"] = "no-cache"  # always revalidate pages/styles so updates show immediately
@@ -549,7 +582,7 @@ def login(b: LoginIn, response: Response, db=Depends(get_db)):
     found = [db.query(User).filter_by(mobile=name, role="customer").first(), db.query(User).filter(User.username == name, User.role != "customer").first()]
     u = next((x for x in found if x and x.is_active and check_pw(b.password, x.password_hash)), None)
     if not u:
-        raise HTTPException(401, "मोबाईल नंबर / वापरकर्ता नाव किंवा पासवर्ड चुकीचा आहे")
+        raise HTTPException(401, L("मोबाईल नंबर / वापरकर्ता नाव किंवा पासवर्ड चुकीचा आहे", "Wrong mobile number / username or password"))
     return login_response(u, response)
 
 
@@ -570,7 +603,7 @@ def register_barber(b: RegBarber, response: Response, db=Depends(get_db)):
     ok = u and u.is_active and u.invite_code and not u.password_hash and \
         secrets.compare_digest(u.invite_code.encode(), b.code.strip().upper().encode())
     if not ok:
-        raise HTTPException(400, "वापरकर्ता नाव किंवा नोंदणी कोड चुकीचा आहे")
+        raise HTTPException(400, L("वापरकर्ता नाव किंवा नोंदणी कोड चुकीचा आहे", "Wrong username or registration code"))
     u.password_hash, u.invite_code = hash_pw(b.password), None
     u.token_version = (u.token_version or 0) + 1
     db.commit()
@@ -580,7 +613,7 @@ def register_barber(b: RegBarber, response: Response, db=Depends(get_db)):
 def barber_by_join(db, code):
     b = db.query(User).filter_by(join_code=(code or "").strip().upper(), role="barber").first() if code else None
     if not b or not b.is_active or not b.password_hash:
-        raise HTTPException(404, "हा QR वैध नाही. न्हाव्याकडून नवीन QR घ्या")
+        raise HTTPException(404, L("हा QR वैध नाही. न्हाव्याकडून नवीन QR घ्या", "This QR is not valid. Get a new QR from your barber"))
     return b
 
 
@@ -600,7 +633,7 @@ def join_barber(code: str, u=Depends(need("customer")), db=Depends(get_db)):
 @app.post("/api/register/customer")
 def register_customer(b: RegCustomer, response: Response, db=Depends(get_db)):
     bar = barber_by_join(db, b.join)
-    taken = HTTPException(400, "या मोबाईल नंबरचे खाते आधीच आहे. कृपया लॉगिन करा")
+    taken = HTTPException(400, L("या मोबाईल नंबरचे खाते आधीच आहे. कृपया लॉगिन करा", "This mobile number already has an account. Please log in"))
     u = db.query(User).filter_by(mobile=b.mobile).first()
     if u and (u.password_hash or u.role != "customer" or not u.is_active):
         raise taken
@@ -612,7 +645,9 @@ def register_customer(b: RegCustomer, response: Response, db=Depends(get_db)):
     try:
         db.flush()
         link(db, bar.id, u.id)
-        notify(db, bar.id, "नवीन ग्राहक", f"{u.name} ({u.mobile}) यांनी तुमच्या QR वरून नोंदणी केली.")
+        notify(db, bar.id, lambda: (L("नवीन ग्राहक", "New customer"),
+            L(f"{u.name} ({u.mobile}) यांनी तुमच्या QR वरून नोंदणी केली.",
+              f"{u.name} ({u.mobile}) registered using your QR.")))
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -621,8 +656,14 @@ def register_customer(b: RegCustomer, response: Response, db=Depends(get_db)):
 
 
 # ---------- shared helpers ----------
-def notify(db, user_id, title, body, kind="info"):
-    db.add(Notification(user_id=user_id, title=title, body=body, kind=kind))
+def notify(db, user_id, text_of, kind="info"):
+    """text_of() returns (title, body); it is run once in each language so every reader sees their own."""
+    both = {}
+    for lang in ("mr", "en"):
+        token = LANG.set(lang)
+        both[lang] = text_of()
+        LANG.reset(token)
+    db.add(Notification(user_id=user_id, title=both["mr"][0], body=both["mr"][1], title_en=both["en"][0], body_en=both["en"][1], kind=kind))
 
 
 def release(db, a):
@@ -702,10 +743,14 @@ def refresh_delays(db, bar):  # tell customers when their expected time moves by
     for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot", Appointment.id.in_(list(etas) or [0])):
         delay, prev = max(0, int((etas[a.id] - slot_dt(a)).total_seconds() // 60)), a.delay_notified or 0
         if delay >= 10 and abs(delay - prev) >= 10:
-            notify(db, a.customer_id, "तुमची वेळ थोडी पुढे गेली", f"{bar.name} यांची आधीची सेवा लांबल्याने तुमची अंदाजे वेळ {fmt_slot(a.slot_date, etas[a.id].strftime('%H:%M'))} आहे (सुमारे {delay} मिनिटे उशीर).", "delay")
+            notify(db, a.customer_id, lambda: (L("तुमची वेळ थोडी पुढे गेली", "Your time moved a little"),
+            L(f"{bar.name} यांची आधीची सेवा लांबल्याने तुमची अंदाजे वेळ {fmt_slot(a.slot_date, etas[a.id].strftime('%H:%M'))} आहे (सुमारे {delay} मिनिटे उशीर).",
+              f"{bar.name}'s earlier service is running long. Your expected time is {fmt_slot(a.slot_date, etas[a.id].strftime('%H:%M'))} (about {delay} min late).")), "delay")
             a.delay_notified, changed = delay, True
         elif delay < 10 and prev >= 10:
-            notify(db, a.customer_id, "तुमची वेळ पूर्ववत", f"आता तुमची भेट ठरलेल्या वेळेला ({fmt_slot(a.slot_date, a.slot_time)}) सुरू होईल.", "delay")
+            notify(db, a.customer_id, lambda: (L("तुमची वेळ पूर्ववत", "Back on time"),
+            L(f"आता तुमची भेट ठरलेल्या वेळेला ({fmt_slot(a.slot_date, a.slot_time)}) सुरू होईल.",
+              f"Your visit will now start at the booked time ({fmt_slot(a.slot_date, a.slot_time)}).")), "delay")
             a.delay_notified, changed = 0, True
     if changed:
         db.commit()
@@ -748,11 +793,11 @@ def queue_info(db, a):  # position in the queue and minutes of work ahead
 
 def appt_out(db, a, customer=False, barber=False, etas=None):
     total, paid, pending = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0), bool(a.pay_pending)
-    d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[i["name"] for i in items_of(a)], lines=items_of(a),
+    d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[tx(i["name"]) for i in items_of(a)], lines=[dict(i, name=tx(i["name"])) for i in items_of(a)],
              total=total, duration=a.duration_min or 0, paid=paid, due=(total - paid) if a.status == "completed" and not pending else 0,
              priority=bool(a.priority), pay_pending=pending,
              taken=a.taken_min, elapsed=elapsed_sec(a) if a.status == "in_progress" else 0,
-             reason=a.cancel_reason, when=fmt_dt(a.completed_at or a.created_at))
+             reason=tx(a.cancel_reason), when=fmt_dt(a.completed_at or a.created_at))
     if a.kind == "queue" and a.status == "booked":
         d["pos"], d["wait"] = queue_info(db, a)
     if a.kind == "slot" and a.status == "booked" and a.slot_date:
@@ -783,21 +828,23 @@ def cancel_booked(db, u):
         a.status, a.cancel_reason, a.completed_at = "cancelled", "खाते निष्क्रिय केले", now()
         release(db, a)
         if u.role == "barber":
-            notify(db, a.customer_id, "भेट रद्द झाली", f"{u.name} सध्या उपलब्ध नाहीत, त्यामुळे तुमची भेट रद्द झाली.", "cancel")
+            notify(db, a.customer_id, lambda: (L("भेट रद्द झाली", "Booking cancelled"),
+            L(f"{u.name} सध्या उपलब्ध नाहीत, त्यामुळे तुमची भेट रद्द झाली.",
+              f"{u.name} is no longer available, so your booking was cancelled.")), "cancel")
 
 
 # ---------- people management: admin -> barbers, barber -> own customers ----------
 def my_customer(db, barber, cid):
     c = db.query(User).filter(User.role == "customer", User.id == cid).first()
     if not c or not db.get(Link, (barber.id, cid)):
-        raise HTTPException(404, "सापडले नाही")
+        raise HTTPException(404, L("सापडले नाही", "Not found"))
     return c
 
 
 def admin_barber(db, pid):
     p = db.query(User).filter(User.role == "barber", User.id == pid).first()
     if not p:
-        raise HTTPException(404, "सापडले नाही")
+        raise HTTPException(404, L("सापडले नाही", "Not found"))
     return p
 
 
@@ -806,7 +853,7 @@ def save_barber(db):
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise HTTPException(400, "हे वापरकर्ता नाव आधीच वापरात आहे")
+        raise HTTPException(400, L("हे वापरकर्ता नाव आधीच वापरात आहे", "This username is already taken"))
 
 
 def delete_user(db, p):
@@ -885,7 +932,7 @@ def list_customers(who=Depends(need("barber")), db=Depends(get_db)):
 def own_only_customer(db, barber, cid):  # account changes: only while no other barber shares this customer
     c = my_customer(db, barber, cid)
     if db.query(Link).filter(Link.customer_id == cid, Link.barber_id != barber.id).first():
-        raise HTTPException(400, "हा ग्राहक इतर न्हाव्यांकडेही आहे, त्यामुळे खाते येथून बदलता येत नाही")
+        raise HTTPException(400, L("हा ग्राहक इतर न्हाव्यांकडेही आहे, त्यामुळे खाते येथून बदलता येत नाही", "This customer also visits another barber, so the account cannot be changed here"))
     return c
 
 
@@ -896,11 +943,11 @@ def edit_customer(cid: int, b: CustomerEdit, u=Depends(need("barber")), db=Depen
         c.name = b.name
     if b.mobile is not None and b.mobile != c.mobile:
         if db.query(User).filter(User.mobile == b.mobile, User.id != c.id).first():
-            raise HTTPException(400, "हा मोबाईल नंबर आधीच दुसऱ्या खात्याशी जोडलेला आहे")
+            raise HTTPException(400, L("हा मोबाईल नंबर आधीच दुसऱ्या खात्याशी जोडलेला आहे", "This mobile number is linked to another account"))
         c.mobile = b.mobile
     if b.password is not None:
         if not c.mobile:
-            raise HTTPException(400, "आधी ग्राहकाचा मोबाईल नंबर टाका")
+            raise HTTPException(400, L("आधी ग्राहकाचा मोबाईल नंबर टाका", "Add the customer's mobile number first"))
         c.password_hash, c.invite_code, c.token_version = hash_pw(b.password), None, (c.token_version or 0) + 1
     if b.is_active is not None:
         set_active(db, c, b.is_active)
@@ -921,11 +968,11 @@ def set_lunch(b: LunchIn, u=Depends(need("barber")), db=Depends(get_db)):
         u.lunch_start = u.lunch_end = None
     else:
         if not (b.start and b.end):
-            raise HTTPException(400, "जेवणाची सुरू व संपण्याची दोन्ही वेळ द्या")
+            raise HTTPException(400, L("जेवणाची सुरू व संपण्याची दोन्ही वेळ द्या", "Give both the start and end of lunch"))
         if hhmm(b.end) <= hhmm(b.start):
-            raise HTTPException(400, "संपण्याची वेळ सुरू होण्याच्या वेळेनंतरची असावी")
+            raise HTTPException(400, L("संपण्याची वेळ सुरू होण्याच्या वेळेनंतरची असावी", "The end time must be after the start time"))
         if hhmm(b.end) - hhmm(b.start) > 240:
-            raise HTTPException(400, "जेवणाची वेळ ४ तासांपेक्षा जास्त नको")
+            raise HTTPException(400, L("जेवणाची वेळ ४ तासांपेक्षा जास्त नको", "Lunch cannot be longer than 4 hours"))
         u.lunch_start, u.lunch_end = b.start, b.end
     conflicts = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot") if any(in_lunch(u, x) for x in (span(slot_times(u), a.slot_time, a.duration_min) or [])))
     db.commit()
@@ -935,7 +982,7 @@ def set_lunch(b: LunchIn, u=Depends(need("barber")), db=Depends(get_db)):
 @app.patch("/api/barber/availability")
 def availability(b: AvailIn, u=Depends(need("barber")), db=Depends(get_db)):
     if b.is_available and not u.shop_open:
-        raise HTTPException(400, "आधी दुकान उघडा")
+        raise HTTPException(400, L("आधी दुकान उघडा", "Open the shop first"))
     u.is_available = b.is_available
     db.commit()
     return person(u)
@@ -943,7 +990,7 @@ def availability(b: AvailIn, u=Depends(need("barber")), db=Depends(get_db)):
 
 # ---------- barber services (prices are set by each barber) ----------
 def sv_out(s):
-    return dict(id=s.id, name=s.name, price=s.price, duration_min=s.duration_min, is_active=s.is_active)
+    return dict(id=s.id, name=tx(s.name), price=s.price, duration_min=s.duration_min, is_active=s.is_active)
 
 
 @app.get("/api/barber/services")
@@ -963,7 +1010,7 @@ def add_service(b: ServiceIn, u=Depends(need("barber")), db=Depends(get_db)):
 def own_service(db, u, sid):
     s = db.query(Service).filter_by(id=sid, barber_id=u.id).first()
     if not s:
-        raise HTTPException(404, "सेवा सापडली नाही")
+        raise HTTPException(404, L("सेवा सापडली नाही", "Service not found"))
     return s
 
 
@@ -972,9 +1019,10 @@ def edit_service(sid: int, b: ServiceEdit, u=Depends(need("barber")), db=Depends
     s = own_service(db, u, sid)
     for k in ("name", "price", "duration_min", "is_active"):
         if getattr(b, k) is not None:
-            setattr(s, k, getattr(b, k))
+            if not (k == "name" and b.name == tx(s.name)):  # an unchanged translated name keeps the stored one
+                setattr(s, k, getattr(b, k))
     if s.is_active and s.price < 1:
-        raise HTTPException(400, "सेवा चालू करण्यापूर्वी किंमत ठरवा")
+        raise HTTPException(400, L("सेवा चालू करण्यापूर्वी किंमत ठरवा", "Set a price before switching the service on"))
     db.commit()
     return sv_out(s)
 
@@ -1029,12 +1077,12 @@ def today_blocked(db, bar):  # why nothing more can be booked for today (None = 
     today = now().date().isoformat()
     if not bar.shop_open:
         if bar.closed_on == today or minute_now() >= hhmm(hours(bar)[1]):
-            return "आज दुकान बंद आहे"
+            return L("आज दुकान बंद आहे", "The shop is closed today")
         return None  # not opened yet: later times today can still be reserved
     if not bar.is_available:
-        return "हे न्हावी सध्या उपलब्ध नाहीत"
+        return L("हे न्हावी सध्या उपलब्ध नाहीत", "This barber is not available right now")
     if day_full(db, bar):
-        return "आजची शेवटची सेवा सुरू आहे, आज आणखी बुकिंग होणार नाही"
+        return L("आजची शेवटची सेवा सुरू आहे, आज आणखी बुकिंग होणार नाही", "The last service of the day is in progress; no more bookings today")
     return None
 
 
@@ -1043,14 +1091,14 @@ def check_when(db, d, t, minutes, bar):
     try:
         dd = date.fromisoformat(d or "")
     except ValueError:
-        raise HTTPException(400, "तारीख चुकीची आहे")
+        raise HTTPException(400, L("तारीख चुकीची आहे", "Invalid date"))
     s = span(slot_times(bar, dd), t or "", minutes)
     if not today <= dd <= today + timedelta(days=6) or not s or (dd == today and t <= now().strftime("%H:%M")):
-        raise HTTPException(400, "ही वेळ निवडता येणार नाही")
+        raise HTTPException(400, L("ही वेळ निवडता येणार नाही", "This time cannot be selected"))
     if dd == today and not bar.shop_open and today_blocked(db, bar):
-        raise HTTPException(400, "आज दुकान बंद आहे, दुसरा दिवस निवडा")
+        raise HTTPException(400, L("आज दुकान बंद आहे, दुसरा दिवस निवडा", "The shop is closed today, pick another day"))
     if any(in_lunch(bar, x) for x in s):
-        raise HTTPException(400, "ही वेळ न्हाव्यांच्या जेवणाच्या वेळेत येते, दुसरी वेळ निवडा")
+        raise HTTPException(400, L("ही वेळ न्हाव्यांच्या जेवणाच्या वेळेत येते, दुसरी वेळ निवडा", "This time falls in the barber's lunch break, pick another"))
     return dd.isoformat(), s
 
 
@@ -1060,12 +1108,12 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
     if u.role == "barber":
         barber_id = u.id
     elif u.role != "customer" or not barber_id or not db.get(Link, (barber_id, u.id)):
-        raise HTTPException(403, "परवानगी नाही")
+        raise HTTPException(403, L("परवानगी नाही", "Not allowed"))
     today = now().date()
     dates = [(today + timedelta(days=i)).isoformat() for i in range(7)]
     d = date_ or dates[0]
     if d not in dates:
-        raise HTTPException(400, "तारीख चुकीची आहे")
+        raise HTTPException(400, L("तारीख चुकीची आहे", "Invalid date"))
     bar = db.get(User, barber_id)
     held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=barber_id, slot_date=d) if h.appointment_id != exclude}
     cur, ts, n, out = now().strftime("%H:%M"), slot_times(bar, date.fromisoformat(d)), max(1, math.ceil(duration / SLOT_MIN)), []
@@ -1094,7 +1142,9 @@ def mark_missed(db, bar, appts):
     for a in appts:
         if not a.priority:
             a.priority = True
-            notify(db, a.customer_id, "तुम्हाला पहिले प्राधान्य", f"{bar.name} यांचे दुकान तुमच्या भेटीच्या वेळी उघडे नव्हते. भेट रद्द झालेली नाही: दुकान पुन्हा उघडताच तुम्हाला सर्वप्रथम वेळ मिळेल.", "reschedule")
+            notify(db, a.customer_id, lambda: (L("तुम्हाला पहिले प्राधान्य", "You have first priority"),
+            L(f"{bar.name} यांचे दुकान तुमच्या भेटीच्या वेळी उघडे नव्हते. भेट रद्द झालेली नाही: दुकान पुन्हा उघडताच तुम्हाला सर्वप्रथम वेळ मिळेल.",
+              f"{bar.name}'s shop was not open at your time. Your booking is not cancelled: you get the first time when the shop reopens.")), "reschedule")
 
 
 def expire_overdue(db, bar, at):
@@ -1115,10 +1165,13 @@ def expire_overdue(db, bar, at):
         a.status, a.completed_at, a.priority = "expired", since + timedelta(minutes=EXPIRE_AFTER), False
         a.cancel_reason = f"ठरलेल्या वेळेनंतर {EXPIRE_AFTER} मिनिटांत सेवा सुरू झाली नाही"
         release(db, a)
-        when = fmt_slot(a.slot_date, a.slot_time)
-        notify(db, a.customer_id, "तुमची भेट कालबाह्य झाली", f"{bar.name} यांच्याकडील {when} ची भेट {EXPIRE_AFTER} मिनिटांत सुरू न झाल्याने कालबाह्य झाली. तुम्ही नवीन भेट बुक करू शकता.", "cancel")
+        notify(db, a.customer_id, lambda: (L("तुमची भेट कालबाह्य झाली", "Your booking expired"),
+            L(f"{bar.name} यांच्याकडील {fmt_slot(a.slot_date, a.slot_time)} ची भेट {EXPIRE_AFTER} मिनिटांत सुरू न झाल्याने कालबाह्य झाली. तुम्ही नवीन भेट बुक करू शकता.",
+              f"Your {fmt_slot(a.slot_date, a.slot_time)} booking with {bar.name} expired because it did not start within {EXPIRE_AFTER} minutes. You can book again.")), "cancel")
         c = db.get(User, a.customer_id)
-        notify(db, bar.id, "भेट कालबाह्य झाली", f"{c.name if c else 'ग्राहक'} यांची {when} ची भेट कालबाह्य झाली, वेळ मोकळी झाली.", "cancel")
+        notify(db, bar.id, lambda: (L("भेट कालबाह्य झाली", "A booking expired"),
+            L(f"{c.name if c else 'ग्राहक'} यांची {fmt_slot(a.slot_date, a.slot_time)} ची भेट कालबाह्य झाली, वेळ मोकळी झाली.",
+              f"{c.name if c else 'A customer'}'s {fmt_slot(a.slot_date, a.slot_time)} booking expired; the time is free again.")), "cancel")
     db.flush()
 
 
@@ -1129,15 +1182,21 @@ def close_shop(db, bar, at, auto):
         a.status, a.completed_at, a.pay_pending = "completed", at, True
         a.taken_min = max(1, round((at - a.started_at).total_seconds() / 60)) if a.started_at else None
         release(db, a)
-        notify(db, a.customer_id, "सेवा पूर्ण झाली", f"दुकान बंद होताना {bar.name} यांच्याकडील तुमची सेवा पूर्ण नोंदवली. एकूण ₹{a.total or 0}.", "done")
-        notify(db, bar.id, "पेमेंट नोंदवा", f"दुकान बंद झाल्याने सेवा आपोआप पूर्ण झाली (₹{a.total or 0}). 'आज' पानावर पेमेंट नोंदवा.", "payment")
+        notify(db, a.customer_id, lambda: (L("सेवा पूर्ण झाली", "Service completed"),
+            L(f"दुकान बंद होताना {bar.name} यांच्याकडील तुमची सेवा पूर्ण नोंदवली. एकूण ₹{a.total or 0}.",
+              f"Your service with {bar.name} was marked complete at closing. Total ₹{a.total or 0}.")), "done")
+        notify(db, bar.id, lambda: (L("पेमेंट नोंदवा", "Record the payment"),
+            L(f"दुकान बंद झाल्याने सेवा आपोआप पूर्ण झाली (₹{a.total or 0}). 'आज' पानावर पेमेंट नोंदवा.",
+              f"A service was completed automatically at closing (₹{a.total or 0}). Record the payment on the Today page.")), "payment")
     day = at.date().isoformat()
     rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
     mark_missed(db, bar, [a for a in rows if a.kind == "queue" or a.slot_date < day or (auto and a.slot_date == day)])
     if not auto:
         for a in rows:
             if a.kind == "slot" and a.slot_date == day and not a.priority:
-                notify(db, a.customer_id, "दुकान सध्या बंद आहे", f"{bar.name} यांनी दुकान बंद केले आहे. तुमची भेट रद्द नाही: वेळेपर्यंत दुकान न उघडल्यास पुढच्या वेळी तुम्हाला पहिले प्राधान्य मिळेल.", "delay")
+                notify(db, a.customer_id, lambda: (L("दुकान सध्या बंद आहे", "The shop is closed for now"),
+            L(f"{bar.name} यांनी दुकान बंद केले आहे. तुमची भेट रद्द नाही: वेळेपर्यंत दुकान न उघडल्यास पुढच्या वेळी तुम्हाला पहिले प्राधान्य मिळेल.",
+              f"{bar.name} has closed the shop. Your booking is not cancelled: if the shop is not open by your time, you get first priority next time.")), "delay")
     bar.shop_open, bar.is_available, bar.closed_on = False, False, day
 
 
@@ -1217,8 +1276,10 @@ def reschedule_on_open(db, bar):
     for a in missed + others:
         if (a.slot_date, a.slot_time) != old[a.id]:
             moved += 1
-            why = "दुकान बंद असल्याने तुम्हाला पहिले प्राधान्य दिले आहे" if a in missed else "आधी न मिळालेल्या ग्राहकांना प्राधान्य दिल्याने"
-            notify(db, a.customer_id, "तुमची नवीन वेळ", f"{why}. {bar.name} यांच्याकडे तुमची नवीन वेळ: {fmt_slot(a.slot_date, a.slot_time)} (आधी {fmt_slot(*old[a.id])}). जमत नसल्यास भेट रद्द करा.", "reschedule")
+            mine = a in missed
+            notify(db, a.customer_id, lambda: (L("तुमची नवीन वेळ", "Your new time"),
+                L(f"{'दुकान बंद असल्याने तुम्हाला पहिले प्राधान्य दिले आहे' if mine else 'आधी न मिळालेल्या ग्राहकांना प्राधान्य दिल्याने'}. {bar.name} यांच्याकडे तुमची नवीन वेळ: {fmt_slot(a.slot_date, a.slot_time)} (आधी {fmt_slot(*old[a.id])}). जमत नसल्यास भेट रद्द करा.",
+                  f"{'You were given first priority because the shop was closed' if mine else 'Customers who were missed earlier were given priority'}. Your new time with {bar.name}: {fmt_slot(a.slot_date, a.slot_time)} (was {fmt_slot(*old[a.id])}). Cancel if it does not suit you.")), "reschedule")
     return moved
 
 
@@ -1228,7 +1289,7 @@ def shop_open_(u=Depends(need("barber")), db=Depends(get_db)):
     if u.shop_open:
         return dict(person(u), moved=0)
     if n >= close_dt(u, n.date()):
-        raise HTTPException(400, "आजची दुकान बंद होण्याची वेळ झाली आहे. आधी बंद होण्याची वेळ बदला")
+        raise HTTPException(400, L("आजची दुकान बंद होण्याची वेळ झाली आहे. आधी बंद होण्याची वेळ बदला", "It is past today's closing time. Change the closing time first"))
     if u.opened_on != n.date().isoformat():
         u.opened_on, u.opened_at = n.date().isoformat(), n.strftime("%H:%M")
     u.shop_open, u.is_available, u.closed_on, u.last_open = True, True, None, n
@@ -1249,11 +1310,11 @@ def shop_close_(u=Depends(need("barber")), db=Depends(get_db)):
 def shop_hours(b: HoursIn, u=Depends(need("barber")), db=Depends(get_db)):
     _hm(b.open), _hm(b.close)
     if not all(re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", x) for x in (b.open, b.close)):
-        raise HTTPException(400, "वेळ HH:MM स्वरूपात असावी")
+        raise HTTPException(400, L("वेळ HH:MM स्वरूपात असावी", "Time must be in HH:MM format"))
     if hhmm(b.close) - hhmm(b.open) < SLOT_MIN:
-        raise HTTPException(400, "बंद होण्याची वेळ उघडण्याच्या वेळेनंतरची असावी")
+        raise HTTPException(400, L("बंद होण्याची वेळ उघडण्याच्या वेळेनंतरची असावी", "Closing time must be after opening time"))
     if u.shop_open and hhmm(b.close) <= minute_now():
-        raise HTTPException(400, "दुकान आत्ताच बंद करायचे असल्यास 'दुकान बंद करा' दाबा")
+        raise HTTPException(400, L("दुकान आत्ताच बंद करायचे असल्यास 'दुकान बंद करा' दाबा", "To close the shop now, tap 'Close shop'"))
     u.open_time, u.close_time = b.open, b.close
     today = now().date().isoformat()
     outside = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot")
@@ -1302,21 +1363,21 @@ def barber_services(bid: int, u=Depends(need("customer")), db=Depends(get_db)):
 def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     bar = db.get(User, b.barber_id)
     if not bar or bar.role != "barber" or not bar.is_active or not bar.password_hash or not db.get(Link, (bar.id, u.id)):
-        raise HTTPException(404, "न्हावी सापडले नाहीत")
+        raise HTTPException(404, L("न्हावी सापडले नाहीत", "Barber not found"))
     blocked = today_blocked(db, bar)
     if b.kind == "queue":
         if blocked or not bar.shop_open:
-            raise HTTPException(400, blocked or "दुकान अजून उघडलेले नाही. वेळ आरक्षित करा")
+            raise HTTPException(400, blocked or L("दुकान अजून उघडलेले नाही. वेळ आरक्षित करा", "The shop is not open yet. Reserve a time instead"))
         if minute_now() + committed_minutes(db, bar) >= hhmm(hours(bar)[1]):
-            raise HTTPException(400, "आज दुकान बंद होण्यापूर्वी तुमचा क्रमांक येणार नाही. दुसऱ्या दिवसाची वेळ आरक्षित करा")
+            raise HTTPException(400, L("आज दुकान बंद होण्यापूर्वी तुमचा क्रमांक येणार नाही. दुसऱ्या दिवसाची वेळ आरक्षित करा", "Your turn will not come before closing today. Reserve a time on another day"))
     elif b.date == now().date().isoformat() and blocked:
         raise HTTPException(400, blocked)
     if db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(ACTIVE)).first():
-        raise HTTPException(400, "तुमची एक भेट आधीच आरक्षित आहे. नवीन बुकिंगसाठी आधी ती रद्द करा")
+        raise HTTPException(400, L("तुमची एक भेट आधीच आरक्षित आहे. नवीन बुकिंगसाठी आधी ती रद्द करा", "You already have a booking. Cancel it before making a new one"))
     ids = set(b.service_ids)
     sv = db.query(Service).filter(Service.barber_id == bar.id, Service.is_active == True, Service.price > 0, Service.id.in_(ids)).all()  # noqa: E712
     if len(sv) != len(ids):
-        raise HTTPException(400, "निवडलेली सेवा उपलब्ध नाही, कृपया पुन्हा निवडा")
+        raise HTTPException(400, L("निवडलेली सेवा उपलब्ध नाही, कृपया पुन्हा निवडा", "A selected service is not available, please choose again"))
     items = [dict(id=s.id, name=s.name, price=s.price, duration=s.duration_min) for s in sv]
     a = Appointment(customer_id=u.id, barber_id=bar.id, kind=b.kind, items=json.dumps(items, ensure_ascii=False),
                     total=sum(s.price for s in sv), duration_min=sum(s.duration_min for s in sv))
@@ -1330,7 +1391,7 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise HTTPException(409, "ही वेळ आत्ताच कोणीतरी आरक्षित केली. कृपया दुसरी वेळ निवडा")
+        raise HTTPException(409, L("ही वेळ आत्ताच कोणीतरी आरक्षित केली. कृपया दुसरी वेळ निवडा", "Someone just reserved this time. Please pick another"))
     return {"id": a.id}
 
 
@@ -1401,7 +1462,7 @@ def customer_history(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.customer_id == cid, Appointment.status.in_(FINISHED)).order_by(Appointment.completed_at.desc()).limit(100).all()
     pays = db.query(Payment).filter_by(barber_id=u.id, customer_id=cid).order_by(Payment.id.desc()).limit(100).all()
     return dict(name=c.name, balance=balance(db, u.id, cid), rows=[appt_out(db, a) for a in rows],
-                payments=[dict(amount=abs(p.amount), method=p.method, when=fmt_dt(p.created_at), kind="debit" if p.amount < 0 else "paid", note=p.note, settlement=p.appointment_id is None and p.amount > 0) for p in pays])
+                payments=[dict(amount=abs(p.amount), method=p.method, when=fmt_dt(p.created_at), kind="debit" if p.amount < 0 else "paid", note=tx(p.note), settlement=p.appointment_id is None and p.amount > 0) for p in pays])
 
 
 @app.post("/api/barber/customers/{cid}/payment")
@@ -1409,9 +1470,11 @@ def settle(cid: int, b: PayIn, u=Depends(need("barber")), db=Depends(get_db)):
     my_customer(db, u, cid)
     bal = balance(db, u.id, cid)
     if b.amount > bal:
-        raise HTTPException(400, f"रक्कम बाकी रकमेपेक्षा (₹{max(bal, 0)}) जास्त असू शकत नाही")
+        raise HTTPException(400, L(f"रक्कम बाकी रकमेपेक्षा (₹{max(bal, 0)}) जास्त असू शकत नाही", f"Amount cannot be more than the balance (₹{max(bal, 0)})"))
     db.add(Payment(barber_id=u.id, customer_id=cid, amount=b.amount, method=b.method))
-    notify(db, cid, "रक्कम जमा झाली", f"{u.name} यांना ₹{b.amount} मिळाले. बाकी ₹{bal - b.amount}.", "payment")
+    notify(db, cid, lambda: (L("रक्कम जमा झाली", "Payment received"),
+            L(f"{u.name} यांना ₹{b.amount} मिळाले. बाकी ₹{bal - b.amount}.",
+              f"{u.name} received ₹{b.amount}. Balance ₹{bal - b.amount}.")), "payment")
     db.commit()
     return {"balance": bal - b.amount}
 
@@ -1432,7 +1495,9 @@ def add_udhari(cid: int, b: UdhariIn, u=Depends(need("barber")), db=Depends(get_
     my_customer(db, u, cid)
     bal = balance(db, u.id, cid)
     db.add(Payment(barber_id=u.id, customer_id=cid, amount=-b.amount, method="debit", note=(b.note or "").strip() or None))
-    notify(db, cid, "उधार नोंदवले", f"{u.name} यांच्याकडे ₹{b.amount} उधार नोंदवले. एकूण बाकी ₹{bal + b.amount}.", "payment")
+    notify(db, cid, lambda: (L("उधार नोंदवले", "Credit recorded"),
+            L(f"{u.name} यांच्याकडे ₹{b.amount} उधार नोंदवले. एकूण बाकी ₹{bal + b.amount}.",
+              f"{u.name} recorded ₹{b.amount} credit. Total due ₹{bal + b.amount}.")), "payment")
     db.commit()
     return {"balance": bal + b.amount}
 
@@ -1440,7 +1505,7 @@ def add_udhari(cid: int, b: UdhariIn, u=Depends(need("barber")), db=Depends(get_
 def own_booking(db, u, aid):
     a = db.get(Appointment, aid)
     if not a or a.status not in ACTIVE or u.id not in (a.customer_id, a.barber_id):
-        raise HTTPException(404, "भेट सापडली नाही")
+        raise HTTPException(404, L("भेट सापडली नाही", "Booking not found"))
     return a
 
 
@@ -1448,14 +1513,16 @@ def own_booking(db, u, aid):
 def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depends(get_db)):
     a = own_booking(db, u, aid)
     if u.role == "customer" and a.status == "in_progress":
-        raise HTTPException(400, "सेवा सुरू झाली आहे, आता रद्द करता येणार नाही")
+        raise HTTPException(400, L("सेवा सुरू झाली आहे, आता रद्द करता येणार नाही", "The service has started and can no longer be cancelled"))
     reason = (b.reason or "").strip()
     if u.role == "barber" and len(reason) < 2:
-        raise HTTPException(400, "रद्द करण्याचे कारण लिहा")
+        raise HTTPException(400, L("रद्द करण्याचे कारण लिहा", "Write a reason for cancelling"))
     a.status, a.cancel_reason, a.completed_at = "cancelled", reason or None, now()
     release(db, a)
     if u.role == "barber":
-        notify(db, a.customer_id, "तुमची भेट रद्द झाली", f"{u.name} यांनी तुमची भेट रद्द केली. कारण: {reason}", "cancel")
+        notify(db, a.customer_id, lambda: (L("तुमची भेट रद्द झाली", "Your booking was cancelled"),
+            L(f"{u.name} यांनी तुमची भेट रद्द केली. कारण: {tx(reason)}",
+              f"{u.name} cancelled your booking. Reason: {tx(reason)}")), "cancel")
     db.commit()
     refresh_delays(db, db.get(User, a.barber_id))
     return {"ok": True}
@@ -1464,25 +1531,30 @@ def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depen
 def move_booking(db, u, aid, b, early):
     a = own_booking(db, u, aid)
     if a.status != "booked":
-        raise HTTPException(400, "सुरू झालेल्या सेवेची वेळ बदलता येत नाही")
+        raise HTTPException(400, L("सुरू झालेल्या सेवेची वेळ बदलता येत नाही", "A service in progress cannot be rescheduled"))
     d, s = check_when(db, b.date, b.time, a.duration_min, u)
     if early and a.kind == "slot" and datetime.combine(date.fromisoformat(d), dtime.fromisoformat(s[0])) >= slot_dt(a):
-        raise HTTPException(400, "नवीन वेळ सध्याच्या वेळेपेक्षा आधीची असावी")
-    old = fmt_slot(a.slot_date, a.slot_time) if a.kind == "slot" else "रांग"
+        raise HTTPException(400, L("नवीन वेळ सध्याच्या वेळेपेक्षा आधीची असावी", "The new time must be earlier than the current one"))
+    was = (a.slot_date, a.slot_time) if a.kind == "slot" else None
+    old = lambda: fmt_slot(*was) if was else L("रांग", "the queue")
     release(db, a)  # the old slot is free the moment the booking moves
     db.flush()
     a.kind, a.delay_notified, a.priority = "slot", 0, False
     hold(db, a, d, s)
     reason = (b.reason or "").strip()
     if early:
-        notify(db, a.customer_id, "तुमची भेट लवकर घेतली", f"{u.name} यांनी तुमची भेट {old} वरून {fmt_slot(d, s[0])} ला लवकर घेतली." + (f" कारण: {reason}." if reason else "") + " जमत नसल्यास न्हाव्याशी बोला किंवा भेट रद्द करा.", "reschedule")
+        notify(db, a.customer_id, lambda: (L("तुमची भेट लवकर घेतली", "Your visit was moved earlier"),
+            L(f"{u.name} यांनी तुमची भेट {old()} वरून {fmt_slot(d, s[0])} ला लवकर घेतली." + (f" कारण: {tx(reason)}." if reason else "") + " जमत नसल्यास न्हाव्याशी बोला किंवा भेट रद्द करा.",
+              f"{u.name} moved your visit from {old()} to {fmt_slot(d, s[0])}." + (f" Reason: {tx(reason)}." if reason else "") + " If that does not suit you, talk to the barber or cancel.")), "reschedule")
     else:
-        notify(db, a.customer_id, "भेटीची वेळ बदलली", f"{u.name} यांनी तुमची भेट {old} वरून {fmt_slot(d, s[0])} ला हलवली." + (f" कारण: {reason}" if reason else ""), "reschedule")
+        notify(db, a.customer_id, lambda: (L("भेटीची वेळ बदलली", "Visit time changed"),
+            L(f"{u.name} यांनी तुमची भेट {old()} वरून {fmt_slot(d, s[0])} ला हलवली." + (f" कारण: {tx(reason)}" if reason else ""),
+              f"{u.name} moved your visit from {old()} to {fmt_slot(d, s[0])}." + (f" Reason: {tx(reason)}" if reason else ""))), "reschedule")
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-        raise HTTPException(409, "ही वेळ आत्ताच आरक्षित झाली. कृपया दुसरी वेळ निवडा")
+        raise HTTPException(409, L("ही वेळ आत्ताच आरक्षित झाली. कृपया दुसरी वेळ निवडा", "This time was just reserved. Please pick another"))
     refresh_delays(db, u)
     return {"ok": True}
 
@@ -1501,11 +1573,13 @@ def prepone(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(get
 def prepone_request(aid: int, u=Depends(need("customer")), db=Depends(get_db)):
     a = own_booking(db, u, aid)
     if a.customer_id != u.id or a.status != "booked" or a.kind != "slot":
-        raise HTTPException(400, "ही विनंती फक्त ठरलेल्या वेळेच्या भेटीसाठी आहे")
+        raise HTTPException(400, L("ही विनंती फक्त ठरलेल्या वेळेच्या भेटीसाठी आहे", "This request is only for time bookings"))
     if a.prepone_req_at and now() - a.prepone_req_at < timedelta(minutes=10):
-        raise HTTPException(400, "विनंती आधीच पाठवली आहे, थोडा वेळ थांबा")
+        raise HTTPException(400, L("विनंती आधीच पाठवली आहे, थोडा वेळ थांबा", "Request already sent, please wait a little"))
     a.prepone_req_at = now()
-    notify(db, a.barber_id, "लवकर येण्याची विनंती", f"{u.name} यांना भेट ({fmt_slot(a.slot_date, a.slot_time)}) लवकर हवी आहे. वेळ मोकळी असल्यास 'आधी घ्या' दाबा.", "prepone")
+    notify(db, a.barber_id, lambda: (L("लवकर येण्याची विनंती", "Request to come earlier"),
+            L(f"{u.name} यांना भेट ({fmt_slot(a.slot_date, a.slot_time)}) लवकर हवी आहे. वेळ मोकळी असल्यास 'आधी घ्या' दाबा.",
+              f"{u.name} would like to come before {fmt_slot(a.slot_date, a.slot_time)}. If a time is free, tap 'Take earlier'.")), "prepone")
     db.commit()
     return {"ok": True}
 
@@ -1514,15 +1588,17 @@ def prepone_request(aid: int, u=Depends(need("customer")), db=Depends(get_db)):
 def start(aid: int, u=Depends(need("barber")), db=Depends(get_db)):
     a = own_booking(db, u, aid)
     if a.barber_id != u.id or a.status != "booked":
-        raise HTTPException(400, "ही भेट आधीच सुरू झाली आहे")
+        raise HTTPException(400, L("ही भेट आधीच सुरू झाली आहे", "This visit has already started"))
     if not u.shop_open or now() >= close_dt(u, now().date()):
-        raise HTTPException(400, "आधी दुकान उघडा")
+        raise HTTPException(400, L("आधी दुकान उघडा", "Open the shop first"))
     if db.query(Appointment).filter_by(barber_id=u.id, status="in_progress").first():
-        raise HTTPException(400, "आधी सुरू असलेली सेवा पूर्ण करा")
+        raise HTTPException(400, L("आधी सुरू असलेली सेवा पूर्ण करा", "Finish the service in progress first"))
     if a.kind == "slot" and not a.priority and now() < slot_dt(a) - timedelta(minutes=START_EARLY):
-        raise HTTPException(400, f"ही भेट {fmt_slot(a.slot_date, a.slot_time)} ची आहे. आधी सुरू करायची असल्यास प्रथम 'आधी घ्या' / 'वेळ बदला' ने आधीची वेळ द्या.")
+        raise HTTPException(400, L(f"ही भेट {fmt_slot(a.slot_date, a.slot_time)} ची आहे. आधी सुरू करायची असल्यास प्रथम 'आधी घ्या' / 'वेळ बदला' ने आधीची वेळ द्या.", f"This visit is at {fmt_slot(a.slot_date, a.slot_time)}. To start earlier, first give it an earlier time with 'Take earlier' / 'Reschedule'."))
     a.status, a.started_at, a.priority = "in_progress", now(), False
-    notify(db, a.customer_id, "तुमची सेवा सुरू झाली", f"{u.name} यांनी तुमची भेट स्वीकारली आणि सेवा सुरू केली.", "start")
+    notify(db, a.customer_id, lambda: (L("तुमची सेवा सुरू झाली", "Your service has started"),
+            L(f"{u.name} यांनी तुमची भेट स्वीकारली आणि सेवा सुरू केली.",
+              f"{u.name} accepted your visit and started the service.")), "start")
     db.commit()
     refresh_delays(db, u)
     return {"ok": True}
@@ -1536,10 +1612,10 @@ def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_
     else:
         a, unbilled = own_booking(db, u, aid), False
     if not unbilled and a.status != "in_progress":
-        raise HTTPException(400, "आधी 'स्वीकारा व सुरू करा' दाबा")
+        raise HTTPException(400, L("आधी 'स्वीकारा व सुरू करा' दाबा", "Tap 'Accept & start' first"))
     total = a.total or 0
     if b.paid > total:
-        raise HTTPException(400, "भरलेली रक्कम बिलापेक्षा जास्त असू शकत नाही")
+        raise HTTPException(400, L("भरलेली रक्कम बिलापेक्षा जास्त असू शकत नाही", "Amount paid cannot be more than the bill"))
     if unbilled:
         a.pay_pending = False
     else:
@@ -1549,7 +1625,9 @@ def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_
     if b.paid:
         db.add(Payment(barber_id=u.id, customer_id=a.customer_id, appointment_id=a.id, amount=b.paid, method=b.method))
     due = total - b.paid
-    notify(db, a.customer_id, "सेवा पूर्ण झाली", f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + (f". लागलेला वेळ {a.taken_min} मिनिटे" if a.taken_min else "") + ". धन्यवाद!", "done")
+    notify(db, a.customer_id, lambda: (L("सेवा पूर्ण झाली", "Service completed"),
+            L(f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + (f". लागलेला वेळ {a.taken_min} मिनिटे" if a.taken_min else "") + ". धन्यवाद!",
+              f"Total ₹{total}, paid ₹{b.paid}" + (f", due (credit) ₹{due}" if due else "") + (f". Time taken {a.taken_min} min" if a.taken_min else "") + ". Thank you!")), "done")
     db.commit()
     refresh_delays(db, u)
     return {"ok": True}
@@ -1566,22 +1644,22 @@ def qr_image(raw):
             import pypdfium2 as pdfium
             pdf = pdfium.PdfDocument(raw)
         except ImportError:
-            raise HTTPException(500, "PDF सपोर्ट सर्व्हरवर उपलब्ध नाही")
+            raise HTTPException(500, L("PDF सपोर्ट सर्व्हरवर उपलब्ध नाही", "PDF support is not available on the server"))
         except Exception:
-            raise HTTPException(400, "PDF वाचता आली नाही")
+            raise HTTPException(400, L("PDF वाचता आली नाही", "Could not read the PDF"))
         if len(pdf) != 1:
-            raise HTTPException(400, "PDF मध्ये फक्त १ पान असावे")
+            raise HTTPException(400, L("PDF मध्ये फक्त १ पान असावे", "The PDF must have only 1 page"))
         w, h = pdf[0].get_size()
         return pdf[0].render(scale=min(3.0, 2400 / max(w, h, 1))).to_pil().convert("RGB"), "pdf"
     kind = "jpg" if raw[:3] == b"\xff\xd8\xff" else "png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else None
     if not kind:
-        raise HTTPException(400, "फक्त JPG, PNG किंवा १ पानी PDF फाईल चालेल")
+        raise HTTPException(400, L("फक्त JPG, PNG किंवा १ पानी PDF फाईल चालेल", "Only a JPG, PNG or one-page PDF is accepted"))
     try:
         Image.MAX_IMAGE_PIXELS = 30_000_000
         img = Image.open(BytesIO(raw))
         img.load()
     except Exception:
-        raise HTTPException(400, "फोटो वाचता आला नाही")
+        raise HTTPException(400, L("फोटो वाचता आला नाही", "Could not read the photo"))
     if img.mode in ("RGBA", "LA", "P"):
         img = img.convert("RGBA")
         bg = Image.new("RGB", img.size, "white")
@@ -1613,7 +1691,7 @@ def qr_info(row):
 
 def qr_response(row):
     if not row or not row.image:
-        raise HTTPException(404, "QR सापडला नाही")
+        raise HTTPException(404, L("QR सापडला नाही", "QR not found"))
     return Response(row.image, media_type=row.mime or "image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
 
@@ -1632,9 +1710,9 @@ def upload_qr(b: QRIn, u=Depends(need("barber")), db=Depends(get_db)):
     try:
         raw = base64.b64decode(b.data, validate=True)
     except Exception:
-        raise HTTPException(400, "फाईल चुकीची आहे")
+        raise HTTPException(400, L("फाईल चुकीची आहे", "Invalid file"))
     if not raw or len(raw) > MAX_UPLOAD:
-        raise HTTPException(400, "फाईल ४ MB पेक्षा लहान असावी")
+        raise HTTPException(400, L("फाईल ४ MB पेक्षा लहान असावी", "The file must be smaller than 4 MB"))
     img, src = qr_image(raw)
     pa, pn = read_upi(img)
     img.thumbnail((1400, 1400))
@@ -1668,7 +1746,7 @@ def delete_qr(u=Depends(need("barber")), db=Depends(get_db)):
 def pay_barber(db, bid):
     b = db.get(User, bid)
     if not b or b.role != "barber" or not b.is_active:
-        raise HTTPException(404, "न्हावी सापडले नाहीत")
+        raise HTTPException(404, L("न्हावी सापडले नाहीत", "Barber not found"))
     return b
 
 
@@ -1703,18 +1781,20 @@ def pay_claim(b: ClaimIn, u=Depends(need("customer")), db=Depends(get_db)):
     bar = pay_barber(db, b.barber_id)
     free = balance(db, bar.id, u.id) - pending_sum(db, bar.id, u.id)
     if free <= 0:
-        raise HTTPException(400, "या न्हाव्याकडे तुमची कोणतीही रक्कम बाकी नाही")
+        raise HTTPException(400, L("या न्हाव्याकडे तुमची कोणतीही रक्कम बाकी नाही", "You owe this barber nothing"))
     if b.amount > free:
-        raise HTTPException(400, f"रक्कम बाकी रकमेपेक्षा (₹{free}) जास्त असू शकत नाही")
+        raise HTTPException(400, L(f"रक्कम बाकी रकमेपेक्षा (₹{free}) जास्त असू शकत नाही", f"Amount cannot be more than the balance (₹{free})"))
     utr = (b.utr or "").strip().upper()
     if utr and not re.fullmatch(r"[A-Z0-9]{6,30}", utr):
-        raise HTTPException(400, "UTR / व्यवहार क्रमांक चुकीचा आहे")
+        raise HTTPException(400, L("UTR / व्यवहार क्रमांक चुकीचा आहे", "Invalid UTR / transaction number"))
     if db.query(PayClaim).filter_by(barber_id=bar.id, customer_id=u.id, status="pending").count() >= 3:
-        raise HTTPException(400, "आधीची पेमेंट पडताळणी बाकी आहे, थोडा वेळ थांबा")
+        raise HTTPException(400, L("आधीची पेमेंट पडताळणी बाकी आहे, थोडा वेळ थांबा", "Earlier payments are still being checked, please wait"))
     c = PayClaim(barber_id=bar.id, customer_id=u.id, amount=b.amount, utr=utr or None)
     db.add(c)
     db.flush()
-    notify(db, bar.id, "पेमेंट कळवले", f"{u.name} यांनी ₹{b.amount} भरल्याचे कळवले" + (f" (UTR {utr})" if utr else "") + ". कृपया तपासून पुष्टी द्या.", "payment")
+    notify(db, bar.id, lambda: (L("पेमेंट कळवले", "Payment reported"),
+            L(f"{u.name} यांनी ₹{b.amount} भरल्याचे कळवले" + (f" (UTR {utr})" if utr else "") + ". कृपया तपासून पुष्टी द्या.",
+              f"{u.name} says they paid ₹{b.amount}" + (f" (UTR {utr})" if utr else "") + ". Please check and confirm.")), "payment")
     db.commit()
     return claim_out(db, c, barber=True)
 
@@ -1727,7 +1807,7 @@ def my_claims(u=Depends(need("customer")), db=Depends(get_db)):
 def pending_claim(db, u, cid):
     c = db.query(PayClaim).filter_by(id=cid, barber_id=u.id, status="pending").first()
     if not c:
-        raise HTTPException(404, "पेमेंट सापडले नाही")
+        raise HTTPException(404, L("पेमेंट सापडले नाही", "Payment not found"))
     return c
 
 
@@ -1736,12 +1816,14 @@ def claim_confirm(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     c = pending_claim(db, u, cid)
     bal = balance(db, u.id, c.customer_id)
     if c.amount > bal:
-        raise HTTPException(400, f"रक्कम बाकी उधारपेक्षा (₹{max(bal, 0)}) जास्त आहे. हे पेमेंट नाकारा.")
+        raise HTTPException(400, L(f"रक्कम बाकी उधारपेक्षा (₹{max(bal, 0)}) जास्त आहे. हे पेमेंट नाकारा.", f"This is more than the credit due (₹{max(bal, 0)}). Reject this payment."))
     if c.utr and db.query(PayClaim).filter(PayClaim.utr == c.utr, PayClaim.status == "confirmed").first():
-        raise HTTPException(400, "हा UTR आधीच वापरला गेला आहे")
+        raise HTTPException(400, L("हा UTR आधीच वापरला गेला आहे", "This UTR has already been used"))
     c.status, c.decided_at = "confirmed", now()
     db.add(Payment(barber_id=u.id, customer_id=c.customer_id, amount=c.amount, method="upi", note=(f"UTR {c.utr}" if c.utr else "UPI (ग्राहकाने कळवले)")))
-    notify(db, c.customer_id, "पेमेंट मिळाले ✓", f"{u.name} यांना ₹{c.amount} मिळाले. पावती क्र. R{c.id:05d}. बाकी ₹{bal - c.amount}.", "payment")
+    notify(db, c.customer_id, lambda: (L("पेमेंट मिळाले ✓", "Payment confirmed ✓"),
+            L(f"{u.name} यांना ₹{c.amount} मिळाले. पावती क्र. R{c.id:05d}. बाकी ₹{bal - c.amount}.",
+              f"{u.name} received ₹{c.amount}. Receipt no. R{c.id:05d}. Balance ₹{bal - c.amount}.")), "payment")
     db.commit()
     return {"balance": bal - c.amount, "receipt": f"R{c.id:05d}"}
 
@@ -1750,7 +1832,9 @@ def claim_confirm(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
 def claim_reject(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     c = pending_claim(db, u, cid)
     c.status, c.decided_at = "rejected", now()
-    notify(db, c.customer_id, "पेमेंट मिळाले नाही", f"{u.name} यांना ₹{c.amount} चे पेमेंट सापडले नाही. कृपया तपासा किंवा न्हाव्याशी बोला.", "payment")
+    notify(db, c.customer_id, lambda: (L("पेमेंट मिळाले नाही", "Payment not found"),
+            L(f"{u.name} यांना ₹{c.amount} चे पेमेंट सापडले नाही. कृपया तपासा किंवा न्हाव्याशी बोला.",
+              f"{u.name} could not find your ₹{c.amount} payment. Please check or talk to the barber.")), "payment")
     db.commit()
     return {"ok": True}
 
@@ -1759,7 +1843,7 @@ def claim_reject(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
 @app.get("/api/notifications")
 def notifications(u=Depends(current_user), db=Depends(get_db)):
     rows = db.query(Notification).filter_by(user_id=u.id).order_by(Notification.id.desc()).limit(30).all()
-    return dict(unread=sum(1 for n in rows if not n.read), items=[dict(id=n.id, title=n.title, body=n.body, kind=n.kind, read=n.read, when=fmt_dt(n.created_at)) for n in rows])
+    return dict(unread=sum(1 for n in rows if not n.read), items=[dict(id=n.id, title=L(n.title, n.title_en or n.title), body=L(n.body, n.body_en or n.body), kind=n.kind, read=n.read, when=fmt_dt(n.created_at)) for n in rows])
 
 
 @app.post("/api/notifications/{nid}/read")
@@ -1807,5 +1891,5 @@ app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 @app.get("/{path:path}")  # /login, /barber/history, ... all load the app; the browser-side router shows the right page
 def spa(path: str):
     if path.startswith("api/"):
-        raise HTTPException(404, "सापडले नाही")
+        raise HTTPException(404, L("सापडले नाही", "Not found"))
     return FileResponse(BASE / "static" / "index.html")
