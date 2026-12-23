@@ -23,11 +23,13 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 BASE = Path(__file__).resolve().parent.parent
 IST = ZoneInfo("Asia/Kolkata")
 OPEN_AT, CLOSE_AT = os.getenv("OPEN_AT", "10:00"), os.getenv("CLOSE_AT", "21:00")  # default hours; each barber can change their own
+EXPIRE_AFTER = 15  # minutes after its time that a booking the barber has not accepted expires
 LATE_GRACE = 10  # minutes a booking may be past its time when the shop opens before it counts as missed
 SLOT_MIN = int(os.getenv("SLOT_MINUTES", "30"))
 SECRET = os.getenv("SECRET_KEY", "dev-only-change-me")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "0") == "1"
 ACTIVE = ("booked", "in_progress")
+FINISHED = ("completed", "cancelled", "expired")
 START_EARLY = int(os.getenv("START_EARLY_MINUTES", "0"))  # a slot booking cannot be started earlier than this before its time (use "prepone" instead)
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 DEFAULT_SERVICES = [("केस कापणे", 30), ("दाढी", 15), ("फॅन्सी दाढी", 30), ("स्पा", 45), ("ब्लीच", 30), ("हेअर कलर", 60)]
@@ -86,6 +88,7 @@ class User(Base):
     opened_on = Column(String(10))  # date the shop was last opened
     opened_at = Column(String(5))  # first opening time on that date
     closed_on = Column(String(10))  # date the barber (or the clock) closed the shop for the day
+    last_open = Column(DateTime)  # latest time the shop was opened
 
 
 class Link(Base):  # which customers belong to which barber (made by scanning the barber's QR)
@@ -113,7 +116,7 @@ class Appointment(Base):
     kind = Column(String(5), nullable=False)  # queue | slot
     slot_date = Column(String(10))
     slot_time = Column(String(5))
-    status = Column(String(12), default="booked", nullable=False)  # booked | completed | cancelled
+    status = Column(String(12), default="booked", nullable=False)  # booked | in_progress | completed | cancelled | expired
     created_at = Column(DateTime, default=now)
     completed_at = Column(DateTime)  # also used as the cancel time
     items = Column(Text)  # JSON snapshot of chosen services (name, price, duration)
@@ -191,7 +194,7 @@ ADDED = {  # columns introduced after the first version, so existing databases k
     "payments": {"note": "VARCHAR(100)"},
     "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
               "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
-              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)"},
+              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP"},
 }
 
 
@@ -1094,16 +1097,42 @@ def mark_missed(db, bar, appts):
             notify(db, a.customer_id, "तुम्हाला पहिले प्राधान्य", f"{bar.name} यांचे दुकान तुमच्या भेटीच्या वेळी उघडे नव्हते. भेट रद्द झालेली नाही: दुकान पुन्हा उघडताच तुम्हाला सर्वप्रथम वेळ मिळेल.", "reschedule")
 
 
+def expire_overdue(db, bar, at):
+    """Expire time bookings not accepted EXPIRE_AFTER minutes after they could first have been served.
+    Only while the shop is open (a closed shop gives priority instead). The clock does not run while the
+    barber is serving someone else or is at lunch."""
+    if not bar.shop_open or db.query(Appointment.id).filter_by(barber_id=bar.id, status="in_progress").first():
+        return
+    freed = db.query(func.max(Appointment.completed_at)).filter(Appointment.barber_id == bar.id, Appointment.started_at.isnot(None)).scalar()
+    for a in db.query(Appointment).filter_by(barber_id=bar.id, status="booked", kind="slot", slot_date=at.date().isoformat()).all():
+        since = max(x for x in (slot_dt(a), bar.last_open, freed) if x)
+        if bar.lunch_start and bar.lunch_end:
+            ls, le = (datetime.combine(at.date(), dtime.fromisoformat(t)) for t in (bar.lunch_start, bar.lunch_end))
+            if ls <= since < le:
+                since = le
+        if at < since + timedelta(minutes=EXPIRE_AFTER):
+            continue
+        a.status, a.completed_at, a.priority = "expired", since + timedelta(minutes=EXPIRE_AFTER), False
+        a.cancel_reason = f"ठरलेल्या वेळेनंतर {EXPIRE_AFTER} मिनिटांत सेवा सुरू झाली नाही"
+        release(db, a)
+        when = fmt_slot(a.slot_date, a.slot_time)
+        notify(db, a.customer_id, "तुमची भेट कालबाह्य झाली", f"{bar.name} यांच्याकडील {when} ची भेट {EXPIRE_AFTER} मिनिटांत सुरू न झाल्याने कालबाह्य झाली. तुम्ही नवीन भेट बुक करू शकता.", "cancel")
+        c = db.get(User, a.customer_id)
+        notify(db, bar.id, "भेट कालबाह्य झाली", f"{c.name if c else 'ग्राहक'} यांची {when} ची भेट कालबाह्य झाली, वेळ मोकळी झाली.", "cancel")
+    db.flush()
+
+
 def close_shop(db, bar, at, auto):
     """Close at time `at`: the accepted service is completed, waiting customers keep first place for next time."""
+    expire_overdue(db, bar, at)  # before completing the running service: the clock was paused while it ran
     for a in db.query(Appointment).filter_by(barber_id=bar.id, status="in_progress").all():
         a.status, a.completed_at, a.pay_pending = "completed", at, True
         a.taken_min = max(1, round((at - a.started_at).total_seconds() / 60)) if a.started_at else None
         release(db, a)
         notify(db, a.customer_id, "सेवा पूर्ण झाली", f"दुकान बंद होताना {bar.name} यांच्याकडील तुमची सेवा पूर्ण नोंदवली. एकूण ₹{a.total or 0}.", "done")
         notify(db, bar.id, "पेमेंट नोंदवा", f"दुकान बंद झाल्याने सेवा आपोआप पूर्ण झाली (₹{a.total or 0}). 'आज' पानावर पेमेंट नोंदवा.", "payment")
-    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
     day = at.date().isoformat()
+    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
     mark_missed(db, bar, [a for a in rows if a.kind == "queue" or a.slot_date < day or (auto and a.slot_date == day)])
     if not auto:
         for a in rows:
@@ -1130,6 +1159,8 @@ def sweep(force=False):
                     if n >= end:
                         close_shop(db, bar, end, True)
                         db.flush()
+                    else:
+                        expire_overdue(db, bar, n)
                 late = []
                 for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot",
                                                       Appointment.priority.isnot(True), Appointment.slot_date <= n.date().isoformat()):
@@ -1200,7 +1231,7 @@ def shop_open_(u=Depends(need("barber")), db=Depends(get_db)):
         raise HTTPException(400, "आजची दुकान बंद होण्याची वेळ झाली आहे. आधी बंद होण्याची वेळ बदला")
     if u.opened_on != n.date().isoformat():
         u.opened_on, u.opened_at = n.date().isoformat(), n.strftime("%H:%M")
-    u.shop_open, u.is_available, u.closed_on = True, True, None
+    u.shop_open, u.is_available, u.closed_on, u.last_open = True, True, None, n
     db.flush()
     moved = reschedule_on_open(db, u)
     db.commit()
@@ -1315,7 +1346,7 @@ def mine(u=Depends(need("customer")), db=Depends(get_db)):
 
 @app.get("/api/my/history")
 def my_history(u=Depends(need("customer")), db=Depends(get_db)):
-    rows = db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(("completed", "cancelled"))).order_by(Appointment.completed_at.desc()).limit(100).all()
+    rows = db.query(Appointment).filter(Appointment.customer_id == u.id, Appointment.status.in_(FINISHED)).order_by(Appointment.completed_at.desc()).limit(100).all()
     done = [a for a in rows if a.status == "completed"]
     credits = []
     bids = {x for (x,) in db.query(Appointment.barber_id).filter_by(customer_id=u.id, status="completed")} | {x for (x,) in db.query(Payment.barber_id).filter_by(customer_id=u.id)}
@@ -1355,7 +1386,7 @@ def outstanding(db, bid):
 def barber_history(range_: Literal["today", "week", "all"] = Query("today", alias="range"), u=Depends(need("barber")), db=Depends(get_db)):
     today = datetime.combine(now().date(), datetime.min.time())
     start = {"today": today, "week": today - timedelta(days=6), "all": datetime(2000, 1, 1)}[range_]
-    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status.in_(("completed", "cancelled")), Appointment.completed_at >= start).order_by(Appointment.completed_at.desc()).limit(200).all()
+    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status.in_(FINISHED), Appointment.completed_at >= start).order_by(Appointment.completed_at.desc()).limit(200).all()
     done = [a for a in rows if a.status == "completed"]
     collected = db.query(func.coalesce(func.sum(Payment.amount), 0)).filter(Payment.barber_id == u.id, Payment.amount > 0, Payment.created_at >= start).scalar()
     taken = [a.taken_min for a in done if a.taken_min]
@@ -1367,7 +1398,7 @@ def barber_history(range_: Literal["today", "week", "all"] = Query("today", alia
 @app.get("/api/barber/customers/{cid}/history")
 def customer_history(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     c = my_customer(db, u, cid)
-    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.customer_id == cid, Appointment.status.in_(("completed", "cancelled"))).order_by(Appointment.completed_at.desc()).limit(100).all()
+    rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.customer_id == cid, Appointment.status.in_(FINISHED)).order_by(Appointment.completed_at.desc()).limit(100).all()
     pays = db.query(Payment).filter_by(barber_id=u.id, customer_id=cid).order_by(Payment.id.desc()).limit(100).all()
     return dict(name=c.name, balance=balance(db, u.id, cid), rows=[appt_out(db, a) for a in rows],
                 payments=[dict(amount=abs(p.amount), method=p.method, when=fmt_dt(p.created_at), kind="debit" if p.amount < 0 else "paid", note=p.note, settlement=p.appointment_id is None and p.amount > 0) for p in pays])
