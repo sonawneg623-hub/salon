@@ -120,6 +120,7 @@ class User(Base):
     opened_at = Column(String(5))  # first opening time on that date
     closed_on = Column(String(10))  # date the barber (or the clock) closed the shop for the day
     last_open = Column(DateTime)  # latest time the shop was opened
+    works_on = Column(String(10))  # one date on which the weekly off was cancelled
     weekly_off = Column(String(20))  # weekdays the shop stays closed, e.g. "0,3" (Monday = 0)
     holidays = Column(Text)  # comma separated dates
 
@@ -261,7 +262,7 @@ ADDED = {  # columns introduced after the first version, so existing databases k
     "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
     "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
               "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
-              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP",
+              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP", "works_on": "VARCHAR(10)",
               "weekly_off": "VARCHAR(20)", "holidays": "TEXT"},
 }
 
@@ -637,6 +638,8 @@ def is_off(bar, day):
     """A weekly off or holiday. Opening the shop on such a day overrides it."""
     if bar.shop_open and bar.opened_on == day.isoformat():
         return False
+    if bar.works_on == day.isoformat():
+        return day.isoformat() in holidays_of(bar)
     return day.weekday() in weekly_of(bar) or day.isoformat() in holidays_of(bar)
 
 
@@ -1771,6 +1774,29 @@ def shop_hours(b: HoursIn, u=Depends(need("barber")), db=Depends(get_db)):
     return dict(person(u), conflicts=outside)
 
 
+def day_off_cancelled(db, bar, a):
+    notify(db, a.customer_id, lambda: (L("सुट्टी रद्द झाली", "The day off is cancelled"),
+        L(f"{bar.name} यांचे दुकान " + (f"{fmt_slot(a.slot_date, a.slot_time)} रोजी" if a.kind == "slot" else "आज") + " सुरू राहणार आहे. तुमची भेट कायम आहे.",
+          f"{bar.name}'s shop will be open " + (f"at your time, {fmt_slot(a.slot_date, a.slot_time)}" if a.kind == "slot" else "today") + ". Your booking stands.")), "reschedule")
+
+
+@app.post("/api/barber/shop/remove-dayoff")  # today was marked a day off (button, date or weekly off) and the barber will work after all
+def remove_day_off(u=Depends(need("barber")), db=Depends(get_db)):
+    today = now().date()
+    ds = today.isoformat()
+    if u.shop_open or not (is_off(u, today) or u.closed_on == ds):
+        raise HTTPException(400, L("आज सुट्टी नोंदवलेली नाही", "Today is not marked as a day off"))
+    u.closed_on = None
+    u.holidays = ",".join(x for x in holidays_of(u) if x != ds)
+    if today.weekday() in weekly_of(u):
+        u.works_on = ds
+    for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked").all():
+        if a.kind == "queue" or a.slot_date == ds:
+            day_off_cancelled(db, u, a)
+    db.commit()
+    return person(u)
+
+
 @app.put("/api/barber/shop/offdays")
 def shop_offdays(b: OffIn, u=Depends(need("barber")), db=Depends(get_db)):
     today = now().date()
@@ -1783,9 +1809,14 @@ def shop_offdays(b: OffIn, u=Depends(need("barber")), db=Depends(get_db)):
     booked = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "booked", Appointment.kind == "slot",
                                           Appointment.slot_date >= today.isoformat()).all()
     before = {a.id for a in booked if is_off(u, date.fromisoformat(a.slot_date))}
+    if today.weekday() in b.weekly and today.weekday() not in weekly_of(u):
+        u.works_on = None
     u.weekly_off = ",".join(str(x) for x in sorted(set(b.weekly)))
     u.holidays = ",".join(d.isoformat() for d in dates if d >= today)
     hit = [a for a in booked if is_off(u, date.fromisoformat(a.slot_date)) and a.id not in before]
+    for a in booked:
+        if a.id in before and not is_off(u, date.fromisoformat(a.slot_date)):
+            day_off_cancelled(db, u, a)
     for a in hit:  # the booking stays: it gets first priority at the next opening, or the customer cancels and picks another day
         notify(db, a.customer_id, lambda: (L("त्या दिवशी सुट्टी आहे", "The shop will be closed that day"),
                 L(f"{u.name} यांचे दुकान तुमच्या भेटीच्या दिवशी ({fmt_slot(a.slot_date, a.slot_time)}) बंद असेल. भेट रद्द करून दुसरा दिवस निवडा; नाहीतर पुढच्या वेळी दुकान उघडताच तुम्हाला पहिले प्राधान्य मिळेल.",

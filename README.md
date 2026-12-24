@@ -93,3 +93,5 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - Today's given-up times appear under **Freed times** on the barber's Today page; **Add walk-in** puts a customer straight into one. The walk-in form also has a **When** choice (queue or a free time).
 - When a service runs past its estimated time, the next customer (queue no. 1, and any reserved customer who is due) is asked to wait, and is told again as soon as the chair is free.
 - Customers can tap **Change time** on their booking until the service starts.
+
+- Days off can be removed: **Remove today's day off** on the barber's shop card, or tap any saved day or weekday there. Customers with affected bookings are told.

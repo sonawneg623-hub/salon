@@ -405,12 +405,17 @@ function paintShop() {
   const el = $("#shop"); if (!el) return;
   const on = me.shop_open;
   patch(el, `<article class="card shop ${on ? "on" : ""}"><div class="top"><div><h3>${on ? L("दुकान उघडे आहे", "The shop is open") : me.off_today ? L("आज सुट्टी आहे", "Today is a holiday") : me.closed_today ? L("आज दुकान बंद आहे", "The shop is closed today") : L("दुकान अजून उघडलेले नाही", "The shop is not open yet")}</h3><p class="sub">${L("वेळ:", "Hours:")} ${fmtT(me.open_time)} ${L("ते", "to")} ${fmtT(me.close_time)} ${L("· बंद होण्याच्या वेळी आपोआप बंद", "· closes automatically")}</p></div><span class="chip ${on ? "ok live" : "off"}">${on ? L("उघडे", "Open") : L("बंद", "Closed")}</span></div>
-  <div class="row">${on ? `<button class="ghost danger" data-act="shopClose">${L("दुकान बंद करा", "Close shop")}</button>` : `<button class="go" data-act="shopOpen">${L("दुकान उघडा", "Open shop")}</button>${me.closed_today ? "" : `<button class="ghost" data-act="shopOff">${L("आज सुट्टी", "Holiday today")}</button>`}`}<button class="ghost" data-act="shopHours">${ico.edit} ${L("वेळ बदला", "Change time")}</button><button class="ghost" data-act="offDays">${L("सुट्टीचे दिवस", "Days off")}</button></div>${offText(me) ? `<p class="hint">${offText(me)}</p>` : ""}</article>`);
+  <div class="row">${on ? `<button class="ghost danger" data-act="shopClose">${L("दुकान बंद करा", "Close shop")}</button>` : `<button class="go" data-act="shopOpen">${L("दुकान उघडा", "Open shop")}</button>${me.closed_today || me.off_today ? (new Date().toTimeString().slice(0, 5) < me.close_time ? `<button class="ghost" data-act="dayBack">${L("आजची सुट्टी रद्द करा", "Remove today's day off")}</button>` : "") : `<button class="ghost" data-act="shopOff">${L("आज सुट्टी", "Holiday today")}</button>`}`}<button class="ghost" data-act="shopHours">${ico.edit} ${L("वेळ बदला", "Change time")}</button><button class="ghost" data-act="offDays">${L("सुट्टीचे दिवस", "Days off")}</button></div>${offChips(me)}</article>`);
 }
 const WEEK = [L("सोमवार", "Monday"), L("मंगळवार", "Tuesday"), L("बुधवार", "Wednesday"), L("गुरुवार", "Thursday"), L("शुक्रवार", "Friday"), L("शनिवार", "Saturday"), L("रविवार", "Sunday")];
 function offText(x) {
   const w = (x.weekly_off || []).map(i => WEEK[i]).join(", "), d = (x.holidays || []).slice(0, 4).map(fmtD).join(", ");
   return [w && L("साप्ताहिक सुट्टी: ", "Weekly off: ") + w, d && L("सुट्टी: ", "Holidays: ") + d].filter(Boolean).join("<br>");
+}
+function offChips(x) {  // saved days off; tapping one removes it
+  const chip = (kind, v, label) => `<button type="button" class="ghost mini" data-act="offRemove" data-kind="${kind}" data-v="${v}" data-label="${label}" aria-label="${L("सुट्टी हटवा: ", "Remove day off: ")}${label}">${label} ✕</button>`;
+  const all = [...(x.weekly_off || []).map(i => chip("weekly", i, L("दर ", "Every ") + WEEK[i])), ...(x.holidays || []).map(d => chip("date", d, fmtD(d)))];
+  return all.length ? `<p class="hint">${L("नोंदवलेल्या सुट्ट्या (हटवण्यासाठी दाबा):", "Saved days off (tap to remove):")}</p><div class="chipsrow">${all.join("")}</div>` : "";
 }
 function offDialog() {
   let dates = [...(me.holidays || [])];
@@ -760,6 +765,8 @@ const acts = {
   shopOff: () => { if (confirm(L("आज सुट्टी नोंदवायची का? आजच्या बुकिंग असलेल्या ग्राहकांना कळवले जाईल.", "Mark today as a holiday? Customers booked today will be told."))) run(() => shopCall("close", L("आज सुट्टी नोंदवली", "Holiday recorded"))); },
   shopHours: hoursDialog,
   offDays: offDialog,
+  dayBack: () => { if (confirm(L("आजची सुट्टी रद्द करायची का? ग्राहक आज बुकिंग करू शकतील.", "Remove today's day off? Customers will be able to book today."))) run(async () => { Object.assign(me, await api("/barber/shop/remove-dayoff", "POST", {})); paintShop(); paintAvail(); toast(L("आजची सुट्टी रद्द केली", "Today's day off removed")); refresh(); }); },
+  offRemove: d => { if (confirm(L(`"${d.label}" ही सुट्टी हटवायची का?`, `Remove the day off "${d.label}"?`))) run(async () => { const weekly = (me.weekly_off || []).filter(i => d.kind !== "weekly" || i !== +d.v), dates = (me.holidays || []).filter(x => d.kind !== "date" || x !== d.v); Object.assign(me, await api("/barber/shop/offdays", "PUT", { weekly, dates })); paintShop(); toast(L("सुट्टी हटवली", "Day off removed")); refresh(); }); },
   walkin: d => run(() => walkInDialog(d.time)),
   cEdit: d => { const p = people.find(x => x.id == d.id); ask(L("बदल करा", "Edit"), [F.name(p.name), F.mobile(p.mobile || "")], L("जतन करा", "Save"), async v => { await api(`${d.base}/${d.id}`, "PATCH", v); refresh(); }); },
   cPass: d => ask(L("नवीन पासवर्ड (ग्राहकाला टाकायला द्या)", "New password (let the customer type it)"), [{ name: "password", label: L("नवीन पासवर्ड", "New password"), value: "", attrs: 'required type="password" minlength="6" maxlength="64" autocomplete="new-password"' }], L("जतन करा", "Save"), async v => { await api(`${d.base}/${d.id}`, "PATCH", v); toast(L("पासवर्ड बदलला", "Password changed")); refresh(); }),
