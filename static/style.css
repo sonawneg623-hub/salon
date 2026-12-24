@@ -316,3 +316,17 @@ textarea{width:100%;font:inherit;color:var(--ink);background:#0b0b0b;border:1px 
 .ssv{flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--line)}
 .ssv .smr,.ssv .sen{flex:1 1 calc(100% - 34px)}.ssv .sen{margin-left:30px}.ssv button{margin-left:auto}
 a.ghost.wide{display:flex;width:100%}
+
+/* days off and walk-in */
+.days{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+label.day{display:flex;align-items:center;gap:8px;margin:0;padding:10px 12px;border:1px solid var(--line);border-radius:12px}
+.day input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--gold)}
+#hlist{display:flex;flex-wrap:wrap;gap:8px}
+#wnew[hidden]{display:none}
+dialog select{width:100%;font:inherit;color:var(--ink);background:#0b0b0b;border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-top:6px}
+button.gold.wide{width:100%}
+
+/* turn alerts */
+.pushcard{display:flex;flex-direction:column;gap:12px}
+.pushcard button{width:100%}
+label select{display:block;width:100%;font:inherit;color:var(--ink);background:#0b0b0b;border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-top:6px}

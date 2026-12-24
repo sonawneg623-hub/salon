@@ -1,5 +1,6 @@
 """सलून बुकिंग — FastAPI backend (admin / barber / customer)."""
 import asyncio, base64, json, math, os, re, secrets, threading, time
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -13,13 +14,14 @@ from zoneinfo import ZoneInfo
 import bcrypt, jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field
+from sqlalchemy import event
 from sqlalchemy import (Boolean, Column, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint,
                         create_engine, func, inspect, text)
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 BASE = Path(__file__).resolve().parent.parent
 IST = ZoneInfo("Asia/Kolkata")
@@ -118,6 +120,8 @@ class User(Base):
     opened_at = Column(String(5))  # first opening time on that date
     closed_on = Column(String(10))  # date the barber (or the clock) closed the shop for the day
     last_open = Column(DateTime)  # latest time the shop was opened
+    weekly_off = Column(String(20))  # weekdays the shop stays closed, e.g. "0,3" (Monday = 0)
+    holidays = Column(Text)  # comma separated dates
 
 
 class Link(Base):  # which customers belong to which barber (made by scanning the barber's QR)
@@ -144,6 +148,17 @@ class Setting(Base):  # small editable settings; "site" holds what the admin sho
     value = Column(Text, nullable=False)
 
 
+class PushSub(Base):  # one phone / browser that asked for push notifications
+    __tablename__ = "push_subs"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    endpoint = Column(String(600), unique=True, nullable=False)
+    p256dh = Column(String(200), nullable=False)
+    auth = Column(String(100), nullable=False)
+    lang = Column(String(2), default="mr")
+    token_version = Column(Integer, default=0)  # a password reset silences old devices
+
+
 class Appointment(Base):
     __tablename__ = "appointments"
     id = Column(Integer, primary_key=True)
@@ -164,6 +179,7 @@ class Appointment(Base):
     delay_notified = Column(Integer, default=0)  # last delay (minutes) the customer was told about
     prepone_req_at = Column(DateTime)  # when the customer last asked to come earlier
     priority = Column(Boolean, default=False)  # the shop could not serve this booking: first in line at the next opening
+    reminded = Column(String(20))  # which time the "your turn is near" message was already sent for
     pay_pending = Column(Boolean, default=False)  # completed automatically at closing; the barber has not recorded money yet
 
 
@@ -228,13 +244,14 @@ class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
-                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE"},
+                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)"},
     "payments": {"note": "VARCHAR(100)"},
     "services": {"name_en": "VARCHAR(40)"},
     "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
     "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
               "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
-              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP"},
+              "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP",
+              "weekly_off": "VARCHAR(20)", "holidays": "TEXT"},
 }
 
 
@@ -270,6 +287,79 @@ def backfill_links(db):  # customers from before the QR flow stay with the barbe
     for b, c in pairs:
         link(db, b, c)
     db.commit()
+
+
+# ---------- push notifications and live updates ----------
+REV = 0  # goes up on every saved change; open apps watch it and refresh (one server process)
+PUSHER = ThreadPoolExecutor(max_workers=2)
+PUSH_HOSTS = ("fcm.googleapis.com", "android.googleapis.com", ".push.services.mozilla.com", ".push.apple.com", ".notify.windows.com")
+
+
+@event.listens_for(Session, "after_flush")
+def _collect(session, ctx):
+    if session.new or session.dirty or session.deleted:
+        session.info["changed"] = True
+    for n in session.new:
+        if isinstance(n, Notification):
+            session.info.setdefault("push", []).append((n.id, n.user_id, n.title, n.body, n.title_en, n.body_en))
+
+
+@event.listens_for(Session, "after_commit")
+def _publish(session):
+    global REV
+    if session.info.pop("changed", False):
+        REV += 1
+    notes = session.info.pop("push", None)
+    if notes:
+        PUSHER.submit(send_push, notes)
+
+
+@event.listens_for(Session, "after_rollback")
+def _discard(session):
+    session.info.pop("changed", None)
+    session.info.pop("push", None)
+
+
+def vapid_keys(db):
+    """The server's identity for web push: made once and kept in the database, so there is nothing to configure."""
+    row = db.get(Setting, "vapid")
+    if not row:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        key = ec.generate_private_key(ec.SECP256R1())
+        b64 = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        row = Setting(key="vapid", value=json.dumps(dict(
+            private=b64(key.private_numbers().private_value.to_bytes(32, "big")),
+            public=b64(key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)))))
+        db.add(row)
+        db.commit()
+    return json.loads(row.value)
+
+
+def send_push(notes):
+    try:
+        from pywebpush import WebPushException, webpush
+        subject = os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "mailto:admin@example.com"
+        with SessionLocal() as db:
+            private = vapid_keys(db)["private"]
+            for nid, uid, title, body, title_en, body_en in notes:
+                user = db.get(User, uid)
+                for sub in db.query(PushSub).filter_by(user_id=uid).all():
+                    if not user or sub.token_version != (user.token_version or 0):
+                        continue
+                    en = sub.lang == "en"
+                    data = json.dumps(dict(title=(title_en if en else None) or title, body=(body_en if en else None) or body, tag=f"n{nid}"), ensure_ascii=False)
+                    try:
+                        webpush(dict(endpoint=sub.endpoint, keys=dict(p256dh=sub.p256dh, auth=sub.auth)), data,
+                                vapid_private_key=private, vapid_claims={"sub": subject}, ttl=3600, timeout=10, headers={"Urgency": "high"})
+                    except WebPushException as e:
+                        if e.response is not None and e.response.status_code in (404, 410):  # the phone unsubscribed
+                            db.delete(sub)
+                    except Exception as e:
+                        print("push failed:", type(e).__name__)
+            db.commit()
+    except Exception as e:  # a notification problem must never break the app
+        print("push failed:", type(e).__name__, e)
 
 
 def get_db():
@@ -406,6 +496,18 @@ class ResetIn(BaseModel):
     password: Pw
 
 
+class OffIn(BaseModel):
+    weekly: list[int] = Field(max_length=6)
+    dates: list[str] = Field(max_length=60)
+
+
+class WalkIn(BaseModel):
+    customer_id: Optional[int] = None
+    name: Optional[str] = Field(None, max_length=80)
+    mobile: Optional[str] = Field(None, max_length=12)
+    service_ids: list[int] = Field(min_length=1, max_length=12)
+
+
 class HoursIn(BaseModel):
     open: str
     close: str
@@ -511,9 +613,25 @@ def close_dt(bar, day):
     return datetime.combine(day, dtime.fromisoformat(hours(bar)[1]))
 
 
+def weekly_of(bar):
+    return [int(x) for x in (bar.weekly_off or "").split(",") if x]
+
+
+def holidays_of(bar):
+    return [x for x in (bar.holidays or "").split(",") if x]
+
+
+def is_off(bar, day):
+    """A weekly off or holiday. Opening the shop on such a day overrides it."""
+    if bar.shop_open and bar.opened_on == day.isoformat():
+        return False
+    return day.weekday() in weekly_of(bar) or day.isoformat() in holidays_of(bar)
+
+
 def shop_info(bar):
     o, c = hours(bar)
-    return dict(shop_open=bool(bar.shop_open), open_time=o, close_time=c, closed_today=bar.closed_on == now().date().isoformat())
+    return dict(shop_open=bool(bar.shop_open), open_time=o, close_time=c, closed_today=bar.closed_on == now().date().isoformat(), off_today=is_off(bar, now().date()),
+                weekly_off=weekly_of(bar), holidays=[x for x in holidays_of(bar) if x >= now().date().isoformat()])
 
 
 def person(u):
@@ -859,6 +977,18 @@ def queue_info(db, a):  # position in the queue and expected wait
     return len(ahead) + 1, max(0, plan[a.id][0] - minute_now()) if a.id in plan else 0
 
 
+def people_ahead(db, a):  # everyone who will be served before this queue customer
+    bar = db.get(User, a.barber_id)
+    queue = sum(1 for x in db.query(Appointment).filter_by(barber_id=bar.id, kind="queue", status="booked") if queue_key(x) < queue_key(a))
+    serving = db.query(Appointment).filter_by(barber_id=bar.id, status="in_progress").count()
+    plan = today_queue_plan(db, bar)[0]
+    reserved = 0
+    if a.id in plan:
+        reserved = sum(1 for x in db.query(Appointment).filter_by(barber_id=bar.id, kind="slot", status="booked", slot_date=now().date().isoformat())
+                       if hhmm(x.slot_time) < plan[a.id][0])
+    return dict(ahead=queue + serving + reserved, ahead_queue=queue, serving=serving, ahead_reserved=reserved)
+
+
 def appt_out(db, a, customer=False, barber=False, etas=None):
     total, paid, pending = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0), bool(a.pay_pending)
     d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[item_name(i) for i in items_of(a)], lines=[dict(i, name=item_name(i)) for i in items_of(a)],
@@ -868,6 +998,7 @@ def appt_out(db, a, customer=False, barber=False, etas=None):
              reason=tx(a.cancel_reason), when=fmt_dt(a.completed_at or a.created_at))
     if a.kind == "queue" and a.status == "booked":
         d["pos"], d["wait"] = queue_info(db, a)
+        d.update(people_ahead(db, a))
     if a.kind == "slot" and a.status == "booked" and a.slot_date:
         st, n = slot_dt(a), now()
         d["can_start"], d["starts_in"] = (bool(a.priority) and st.date() <= n.date()) or n >= st - timedelta(minutes=START_EARLY), max(0, int((st - n).total_seconds() // 60))
@@ -933,6 +1064,7 @@ def delete_user(db, p):
     db.query(Notification).filter_by(user_id=p.id).delete(synchronize_session=False)
     db.query(PayClaim).filter((PayClaim.customer_id == p.id) | (PayClaim.barber_id == p.id)).delete(synchronize_session=False)
     db.query(Link).filter((Link.customer_id == p.id) | (Link.barber_id == p.id)).delete(synchronize_session=False)
+    db.query(PushSub).filter_by(user_id=p.id).delete(synchronize_session=False)
     db.query(BarberQR).filter_by(barber_id=p.id).delete(synchronize_session=False)
     db.query(Service).filter_by(barber_id=p.id).delete(synchronize_session=False)
     db.query(User).filter(User.created_by == p.id).update({User.created_by: None}, synchronize_session=False)
@@ -1075,7 +1207,7 @@ def availability(b: AvailIn, u=Depends(need("barber")), db=Depends(get_db)):
 
 # ---------- public homepage content (edited by the admin) ----------
 DEFAULT_SITE = dict(address_mr="नगर संभाजीनगर हायवे,\nअशा भेळ शेजारी, नेवासा फाटा", address_en="Nagar–Sambhajinagar Highway,\nnext to Asha Bhel, Newasa Phata",
-                    map_url="", phones=["9657569152", "9730734614"], services=[dict(mr=n, en=TO_EN[n], show=True) for n, _ in DEFAULT_SERVICES])
+                    map_url="", remind_minutes=5, phones=["9657569152", "9730734614"], services=[dict(mr=n, en=TO_EN[n], show=True) for n, _ in DEFAULT_SERVICES])
 
 
 def _text(v):
@@ -1102,13 +1234,14 @@ class SiteIn(BaseModel):
     address_mr: Annotated[str, AfterValidator(_text)]
     address_en: Annotated[str, AfterValidator(_text)]
     map_url: Annotated[str, AfterValidator(_map)] = ""
+    remind_minutes: Literal[5, 10, 15, 30, 60] = 5
     phones: list[Mobile] = Field(min_length=1, max_length=4)
     services: list[SiteService] = Field(max_length=40)
 
 
 def site_of(db):
     row = db.get(Setting, "site")
-    return json.loads(row.value) if row else DEFAULT_SITE
+    return {**DEFAULT_SITE, **json.loads(row.value)} if row else DEFAULT_SITE
 
 
 @app.get("/api/site")  # public: the homepage is shown before login
@@ -1136,6 +1269,66 @@ def save_site(b: SiteIn, u=Depends(need("admin")), db=Depends(get_db)):
     db.add(row)
     db.commit()
     return {"ok": True}
+
+
+# ---------- push subscription, live stream, health ----------
+class PushKeys(BaseModel):
+    p256dh: str = Field(max_length=200)
+    auth: str = Field(max_length=100)
+
+
+class PushIn(BaseModel):
+    endpoint: str = Field(max_length=600)
+    keys: PushKeys
+
+
+class PushOff(BaseModel):
+    endpoint: str = Field(max_length=600)
+
+
+@app.get("/api/push/key")
+def push_key(u=Depends(current_user), db=Depends(get_db)):
+    return {"key": vapid_keys(db)["public"]}
+
+
+@app.post("/api/push/subscribe")
+def push_subscribe(b: PushIn, u=Depends(current_user), db=Depends(get_db)):
+    url = urlparse(b.endpoint)  # the server will call this address, so only real push services are accepted
+    host = url.hostname or ""
+    if url.scheme != "https" or not any(host.endswith(h) if h.startswith(".") else host == h for h in PUSH_HOSTS):
+        raise HTTPException(400, L("हा ब्राउझर सूचनांसाठी चालत नाही", "This browser is not supported for notifications"))
+    sub = db.query(PushSub).filter_by(endpoint=b.endpoint).first() or PushSub(endpoint=b.endpoint)
+    sub.user_id, sub.p256dh, sub.auth, sub.lang, sub.token_version = u.id, b.keys.p256dh, b.keys.auth, LANG.get(), u.token_version or 0
+    db.add(sub)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe(b: PushOff, u=Depends(current_user), db=Depends(get_db)):
+    db.query(PushSub).filter_by(endpoint=b.endpoint, user_id=u.id).delete()
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/events")  # server-sent events: a tiny "something changed" signal, no data in it
+def events(request: Request):
+    with SessionLocal() as db:
+        current_user(request, db)
+
+    async def stream():
+        seen, started, beat = REV, time.monotonic(), time.monotonic()
+        yield "retry: 3000\n\n"
+        while time.monotonic() - started < 55:  # the browser reconnects, which also re-checks the login
+            await asyncio.sleep(1)
+            if REV != seen:
+                seen = REV
+                yield "data: changed\n\n"
+            elif time.monotonic() - beat > 15:
+                beat = time.monotonic()
+                yield ": ping\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 # ---------- barber services (prices are set by each barber) ----------
@@ -1230,6 +1423,8 @@ def a_minutes(db, bar, service_ids):
 def today_blocked(db, bar):  # why nothing more can be booked for today (None = bookable)
     today = now().date().isoformat()
     if not bar.shop_open:
+        if is_off(bar, now().date()):
+            return L("आज सुट्टी आहे", "Today is a holiday")
         if bar.closed_on == today or minute_now() >= hhmm(hours(bar)[1]):
             return L("आज दुकान बंद आहे", "The shop is closed today")
         return None  # not opened yet: later times today can still be reserved
@@ -1251,6 +1446,8 @@ def check_when(db, d, t, minutes, bar):
         raise HTTPException(400, L("ही वेळ निवडता येणार नाही", "This time cannot be selected"))
     if dd == today and not bar.shop_open and today_blocked(db, bar):
         raise HTTPException(400, L("आज दुकान बंद आहे, दुसरा दिवस निवडा", "The shop is closed today, pick another day"))
+    if is_off(bar, dd):
+        raise HTTPException(400, L("या दिवशी सुट्टी आहे, दुसरा दिवस निवडा", "The shop is closed that day, pick another"))
     if any(in_lunch(bar, x) for x in s):
         raise HTTPException(400, L("ही वेळ न्हाव्यांच्या जेवणाच्या वेळेत येते, दुसरी वेळ निवडा", "This time falls in the barber's lunch break, pick another"))
     return dd.isoformat(), s
@@ -1277,6 +1474,8 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
     queued = today_queue_plan(db, bar)[0] if d == dates[0] and u.role == "customer" else {}
     if d == dates[0]:  # the barber may still move bookings within today; customers follow the shop's state
         note = today_blocked(db, bar) if u.role == "customer" or not bar.shop_open else None
+    if is_off(bar, date.fromisoformat(d)):
+        note = L("या दिवशी सुट्टी आहे", "The shop is closed on this day")
     for i, t in enumerate(ts):
         if d == dates[0] and t <= cur:
             continue  # past times are not listed
@@ -1330,6 +1529,32 @@ def expire_overdue(db, bar, at):
     db.flush()
 
 
+def remind(db, bar, n):
+    """Tell customers shortly before their turn: time bookings by their expected time, queue customers by their expected start."""
+    if not bar.shop_open:
+        return
+    lead = site_of(db).get("remind_minutes", 5)
+    free_at = n + timedelta(minutes=current_remaining(db, bar.id))
+    plan = today_queue_plan(db, bar)[0]
+    for a in db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all():
+        if a.kind == "slot":
+            if a.slot_date != n.date().isoformat():
+                continue
+            key, expected = f"{a.slot_date} {a.slot_time}", max(slot_dt(a), free_at)
+            left = math.ceil((expected - n).total_seconds() / 60)
+        else:
+            if a.id not in plan:
+                continue
+            key, left = "queue", plan[a.id][0] - minute_now()
+        if a.reminded == key or left > lead:
+            continue
+        a.reminded, left = key, max(0, left)
+        notify(db, a.customer_id, lambda: (L("तुमचा नंबर येत आहे", "Your turn is coming up"),
+                L(f"{bar.name} यांच्याकडे तुमची सेवा " + (f"सुमारे {left} मिनिटांत सुरू होईल. कृपया सलूनवर या." if left else "आता सुरू होऊ शकते. कृपया सलूनवर या."),
+                  f"Your service with {bar.name} " + (f"should start in about {left} min. Please come to the salon." if left else "can start now. Please come to the salon."))), "reminder")
+    db.flush()
+
+
 def close_shop(db, bar, at, auto):
     """Close at time `at`: the accepted service is completed, waiting customers keep first place for next time."""
     expire_overdue(db, bar, at)  # before completing the running service: the clock was paused while it ran
@@ -1375,6 +1600,7 @@ def sweep(force=False):
                         db.flush()
                     else:
                         expire_overdue(db, bar, n)
+                        remind(db, bar, n)
                 late = []
                 for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot",
                                                       Appointment.priority.isnot(True), Appointment.slot_date <= n.date().isoformat()):
@@ -1389,6 +1615,8 @@ def place(db, bar, a, day, from_min):
     """Give `a` the first free time at or after (day, from_min); returns False if nothing is free for two weeks."""
     for k in range(15):
         d = day + timedelta(days=k)
+        if is_off(bar, d):
+            continue
         ds = d.isoformat()
         held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=bar.id, slot_date=ds)}
         ts = slot_times(bar, d)
@@ -1478,6 +1706,64 @@ def shop_hours(b: HoursIn, u=Depends(need("barber")), db=Depends(get_db)):
     sweep(True)
     db.refresh(u)
     return dict(person(u), conflicts=outside)
+
+
+@app.put("/api/barber/shop/offdays")
+def shop_offdays(b: OffIn, u=Depends(need("barber")), db=Depends(get_db)):
+    today = now().date()
+    try:
+        dates = sorted({date.fromisoformat(x) for x in b.dates})
+    except ValueError:
+        raise HTTPException(400, L("तारीख चुकीची आहे", "Invalid date"))
+    if any(x not in range(7) for x in b.weekly) or any(d > today + timedelta(days=365) for d in dates):
+        raise HTTPException(400, L("तारीख चुकीची आहे", "Invalid date"))
+    booked = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "booked", Appointment.kind == "slot",
+                                          Appointment.slot_date >= today.isoformat()).all()
+    before = {a.id for a in booked if is_off(u, date.fromisoformat(a.slot_date))}
+    u.weekly_off = ",".join(str(x) for x in sorted(set(b.weekly)))
+    u.holidays = ",".join(d.isoformat() for d in dates if d >= today)
+    hit = [a for a in booked if is_off(u, date.fromisoformat(a.slot_date)) and a.id not in before]
+    for a in hit:  # the booking stays: it gets first priority at the next opening, or the customer cancels and picks another day
+        notify(db, a.customer_id, lambda: (L("त्या दिवशी सुट्टी आहे", "The shop will be closed that day"),
+                L(f"{u.name} यांचे दुकान तुमच्या भेटीच्या दिवशी ({fmt_slot(a.slot_date, a.slot_time)}) बंद असेल. भेट रद्द करून दुसरा दिवस निवडा; नाहीतर पुढच्या वेळी दुकान उघडताच तुम्हाला पहिले प्राधान्य मिळेल.",
+                  f"{u.name}'s shop will be closed on the day of your visit ({fmt_slot(a.slot_date, a.slot_time)}). Cancel and pick another day, or you get first priority when the shop next opens.")), "delay")
+    db.commit()
+    return dict(person(u), affected=len(hit))
+
+
+@app.post("/api/barber/walkin")  # a customer standing in the shop, with or without a phone or an account
+def walk_in(b: WalkIn, u=Depends(need("barber")), db=Depends(get_db)):
+    if not u.shop_open:
+        raise HTTPException(400, L("आधी दुकान उघडा", "Open the shop first"))
+    mobile = re.sub(r"\s", "", b.mobile or "")
+    if mobile and not re.fullmatch(r"[6-9]\d{9}", mobile):
+        raise HTTPException(400, L("१० अंकी वैध भारतीय मोबाईल नंबर टाका", "Enter a valid 10-digit Indian mobile number"))
+    ids = set(b.service_ids)
+    sv = db.query(Service).filter(Service.barber_id == u.id, Service.is_active == True, Service.price > 0, Service.id.in_(ids)).all()  # noqa: E712
+    if len(sv) != len(ids):
+        raise HTTPException(400, L("निवडलेली सेवा उपलब्ध नाही, कृपया पुन्हा निवडा", "A selected service is not available, please choose again"))
+    if b.customer_id:
+        c = my_customer(db, u, b.customer_id)
+    else:
+        c = db.query(User).filter_by(mobile=mobile, role="customer").first() if mobile else None
+        if not c:
+            name = (b.name or "").strip()
+            if len(name) < 2:
+                raise HTTPException(400, L("नाव २ ते ८० अक्षरांचे असावे", "Name must be 2 to 80 characters"))
+            c = User(role="customer", name=name, username="w" + secrets.token_hex(10), mobile=mobile or None, created_by=u.id)
+            db.add(c)
+            db.flush()
+    if not c.is_active:
+        raise HTTPException(400, L("हा ग्राहक निष्क्रिय आहे", "This customer is deactivated"))
+    if db.query(Appointment).filter(Appointment.customer_id == c.id, Appointment.status.in_(ACTIVE)).first():
+        raise HTTPException(400, L("या ग्राहकाची एक भेट आधीच आहे", "This customer already has a booking"))
+    link(db, u.id, c.id)
+    items = [dict(id=s.id, name=s.name, name_en=s.name_en, price=s.price, duration=s.duration_min) for s in sv]
+    a = Appointment(customer_id=c.id, barber_id=u.id, kind="queue", items=json.dumps(items, ensure_ascii=False),
+                    total=sum(s.price for s in sv), duration_min=sum(s.duration_min for s in sv))
+    db.add(a)
+    db.commit()
+    return {"id": a.id, "name": c.name}
 
 
 @app.get("/api/barber/join-qr")

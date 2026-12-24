@@ -149,10 +149,45 @@ window.addEventListener("appinstalled", () => { deferredInstall = null; paintIns
 
 /* ---------- notifications (customer) ---------- */
 function paintBell() { const b = $("#badge"); if (b) { b.textContent = nData.unread; b.hidden = !nData.unread; } }
-function sysNotify(n) {
-  if (!("Notification" in window) || Notification.permission !== "granted") return;
+let pushOn = false, live = null, liveWait = null;
+function sysNotify(n) {  // only for devices without push; push already shows it, even when the app is closed
+  if (pushOn || !("Notification" in window) || Notification.permission !== "granted") return;
   navigator.serviceWorker?.ready.then(r => r.showNotification(n.title, { body: n.body, icon: "/static/icon-192.png", tag: "n" + n.id })).catch(() => {});
 }
+async function enablePush() {  // register this phone for push (permission must already be granted)
+  if (!("Notification" in window) || !("PushManager" in window) || Notification.permission !== "granted") return false;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const { key } = await api("/push/key");
+    const raw = Uint8Array.from(atob(key.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+    const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: raw });
+    await api("/push/subscribe", "POST", sub.toJSON());
+    return (pushOn = true);
+  } catch { return (pushOn = false); }
+}
+async function disablePush() {  // on logout: the next person on this phone must not get these messages
+  try {
+    const sub = await (await navigator.serviceWorker?.getRegistration())?.pushManager?.getSubscription();
+    if (sub) { await api("/push/unsubscribe", "POST", { endpoint: sub.endpoint }).catch(() => {}); await sub.unsubscribe(); }
+  } catch {}
+  pushOn = false;
+}
+function pushBanner() {
+  const el = $("#pushbar"); if (!el) return;
+  const can = "Notification" in window && "PushManager" in window;
+  const ios = /iphone|ipad/i.test(navigator.userAgent) && !matchMedia("(display-mode: standalone)").matches;
+  el.innerHTML = can && Notification.permission === "default"
+    ? `<article class="card pushcard"><b>${L("तुमचा नंबर जवळ आल्यावर फोनवर सूचना मिळवा", "Get a phone alert when your turn is near")}</b><button class="gold" data-act="perm">${L("सूचना चालू करा", "Turn on notifications")}</button></article>`
+    : can && Notification.permission === "denied" ? `<p class="hint">${L("सूचना बंद आहेत. ब्राउझरच्या साइट सेटिंगमधून त्या चालू करा.", "Notifications are blocked. Allow them in your browser's site settings.")}</p>`
+    : !can && ios ? `<p class="hint">${L("iPhone वर सूचना मिळण्यासाठी आधी हे ॲप होम स्क्रीनवर जोडा (शेअर → Add to Home Screen).", "On iPhone, first add this app to the home screen to get alerts (Share → Add to Home Screen).")}</p>` : "";
+}
+// live updates: the server says "something changed" and the open page reloads its data at once
+function startLive() {
+  if (live || !("EventSource" in window)) return;
+  live = new EventSource("/api/events");
+  live.onmessage = () => { clearTimeout(liveWait); liveWait = setTimeout(() => { if (!document.hidden) { reload?.().catch(() => {}); pollNotif(); } }, 250); };
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && me && me.role !== "admin") { reload?.().catch(() => {}); pollNotif(); } });
 async function pollNotif() {
   if (!me || me.role === "admin") return;
   try {
@@ -161,8 +196,8 @@ async function pollNotif() {
     nSeen = Math.max(nSeen, 0, ...d.items.map(i => i.id)); nData = d; paintBell();
   } catch {}
 }
-function startNotif() { nSeen = -1; pollNotif(); nTimer = setInterval(pollNotif, 5000); }
-function stopNotif() { clearInterval(nTimer); nTimer = null; nData = { unread: 0, items: [] }; }
+function startNotif() { nSeen = -1; pollNotif(); nTimer = setInterval(pollNotif, 5000); enablePush(); startLive(); }
+function stopNotif() { live?.close(); live = null; clearInterval(nTimer); nTimer = null; nData = { unread: 0, items: [] }; }
 function notesHtml() {
   const perm = "Notification" in window && Notification.permission === "default";
   return `<h3>${L("सूचना", "Notifications")}</h3>${nData.items.length ? `<div class="row nrow"><button class="ghost mini" data-act="nReadAll" ${nData.unread ? "" : "disabled"}>${L("सर्व वाचले म्हणून नोंदवा", "Mark all as read")}</button><button class="ghost mini danger" data-act="nClear">${L("सर्व साफ करा", "Clear all")}</button></div>` : ""}
@@ -317,12 +352,13 @@ async function siteView() {
     <label>${L("मराठीत", "In Marathi")}<textarea name="address_mr" rows="3" maxlength="250" required>${esc(site.address_mr)}</textarea></label>
     <label>${L("इंग्रजीत", "In English")}<textarea name="address_en" rows="3" maxlength="250" required>${esc(site.address_en)}</textarea></label>
     <label>${L("Google Maps लिंक (ऐच्छिक)", "Google Maps link (optional)")}<input name="map_url" type="url" value="${esc(site.map_url)}" placeholder="https://maps.app.goo.gl/…"></label></article>
+    <article class="card"><h3>${L("आठवण सूचना", "Turn reminder")}</h3><label>${L("नंबर येण्याच्या किती मिनिटे आधी", "Minutes before the turn")}<select name="remind_minutes">${[5, 10, 15, 30, 60].map(n => `<option value="${n}" ${site.remind_minutes === n ? "selected" : ""}>${mins(n)}</option>`).join("")}</select></label></article>
     <article class="card"><h3>${L("संपर्क नंबर", "Contact numbers")}</h3><div id="sphones">${site.phones.map(sitePhone).join("")}</div><button type="button" class="ghost mini" data-act="sitePhone">${ico.plus} ${L("नंबर जोडा", "Add number")}</button></article>
     <article class="card"><h3>${L("सेवा", "Services")}</h3><p class="sub">${L("खूण केलेल्या सेवा मुख्य पानावर दिसतात.", "Ticked services appear on the homepage.")}</p><div id="ssvs">${site.services.map(siteService).join("")}</div><button type="button" class="ghost mini" data-act="siteService">${ico.plus} ${L("सेवा जोडा", "Add service")}</button></article>
     <p class="err"></p><button class="primary wide">${L("जतन करा", "Save")}</button>`;
   f.onsubmit = async e => {
     e.preventDefault();
-    const body = { ...Object.fromEntries(new FormData(f)), phones: $$(".sphone", f).map(i => i.value), services: $$(".ssv", f).map(r => ({ show: $(".sshow", r).checked, mr: $(".smr", r).value, en: $(".sen", r).value })) };
+    const fields = Object.fromEntries(new FormData(f)), body = { ...fields, remind_minutes: +fields.remind_minutes, phones: $$(".sphone", f).map(i => i.value), services: $$(".ssv", f).map(r => ({ show: $(".sshow", r).checked, mr: $(".smr", r).value, en: $(".sen", r).value })) };
     try { await api("/admin/site", "PUT", body); $(".err", f).textContent = ""; toast(L("मुख्य पान जतन केले", "Homepage saved")); }
     catch (x) { $(".err", f).textContent = x.message; }
   };
@@ -331,7 +367,7 @@ async function siteView() {
 /* ---------- barber: today / customers ---------- */
 function barberView(tab) {
   layout(`<h2 class="hi">${L("नमस्कार,", "Hello,")}<br><span class="gname">${esc(me.name)}</span></h2><section id="shop"></section><section id="av"></section><div id="lunch"></div><div id="stats" class="stats"></div>`,
-    tab === "today" ? `<button class="ghost wide" data-act="joinqr" style="margin-bottom:10px">${ico.qr} ${L("ग्राहक नोंदणी QR", "Customer registration QR")}</button><div id="today">${SKEL}</div>` : `<article class="card qrcard" id="joinbox"></article><h2 class="sec">${L("माझे ग्राहक", "My customers")}</h2><div id="people">${SKEL}</div>`, nav(BNAV));
+    tab === "today" ? `<button class="gold wide" data-act="walkin" style="margin-bottom:10px">${ico.plus} ${L("थेट आलेला ग्राहक जोडा", "Add walk-in customer")}</button><button class="ghost wide" data-act="joinqr" style="margin-bottom:10px">${ico.qr} ${L("ग्राहक नोंदणी QR", "Customer registration QR")}</button><div id="today">${SKEL}</div>` : `<article class="card qrcard" id="joinbox"></article><h2 class="sec">${L("माझे ग्राहक", "My customers")}</h2><div id="people">${SKEL}</div>`, nav(BNAV));
   paintShop(); paintAvail(); paintLunch();
   if (tab !== "today") run(async () => { const q = await getJoinQR(), e = $("#joinbox"); if (e) e.innerHTML = `<h3>${L("ग्राहक नोंदणी QR", "Customer registration QR")}</h3>${joinHtml(q)}`; });
   poll(tab === "today" ? loadToday : () => loadPeople("/barber/customers"));
@@ -339,8 +375,47 @@ function barberView(tab) {
 function paintShop() {
   const el = $("#shop"); if (!el) return;
   const on = me.shop_open;
-  el.innerHTML = `<article class="card shop ${on ? "on" : ""}"><div class="top"><div><h3>${on ? L("दुकान उघडे आहे", "The shop is open") : me.closed_today ? L("आज दुकान बंद आहे", "The shop is closed today") : L("दुकान अजून उघडलेले नाही", "The shop is not open yet")}</h3><p class="sub">${L("वेळ:", "Hours:")} ${fmtT(me.open_time)} ${L("ते", "to")} ${fmtT(me.close_time)} ${L("· बंद होण्याच्या वेळी आपोआप बंद", "· closes automatically")}</p></div><span class="chip ${on ? "ok live" : "off"}">${on ? L("उघडे", "Open") : L("बंद", "Closed")}</span></div>
-  <div class="row">${on ? `<button class="ghost danger" data-act="shopClose">${L("दुकान बंद करा", "Close shop")}</button>` : `<button class="go" data-act="shopOpen">${L("दुकान उघडा", "Open shop")}</button>${me.closed_today ? "" : `<button class="ghost" data-act="shopOff">${L("आज सुट्टी", "Holiday today")}</button>`}`}<button class="ghost" data-act="shopHours">${ico.edit} ${L("वेळ बदला", "Change time")}</button></div></article>`;
+  el.innerHTML = `<article class="card shop ${on ? "on" : ""}"><div class="top"><div><h3>${on ? L("दुकान उघडे आहे", "The shop is open") : me.off_today ? L("आज सुट्टी आहे", "Today is a holiday") : me.closed_today ? L("आज दुकान बंद आहे", "The shop is closed today") : L("दुकान अजून उघडलेले नाही", "The shop is not open yet")}</h3><p class="sub">${L("वेळ:", "Hours:")} ${fmtT(me.open_time)} ${L("ते", "to")} ${fmtT(me.close_time)} ${L("· बंद होण्याच्या वेळी आपोआप बंद", "· closes automatically")}</p></div><span class="chip ${on ? "ok live" : "off"}">${on ? L("उघडे", "Open") : L("बंद", "Closed")}</span></div>
+  <div class="row">${on ? `<button class="ghost danger" data-act="shopClose">${L("दुकान बंद करा", "Close shop")}</button>` : `<button class="go" data-act="shopOpen">${L("दुकान उघडा", "Open shop")}</button>${me.closed_today ? "" : `<button class="ghost" data-act="shopOff">${L("आज सुट्टी", "Holiday today")}</button>`}`}<button class="ghost" data-act="shopHours">${ico.edit} ${L("वेळ बदला", "Change time")}</button><button class="ghost" data-act="offDays">${L("सुट्टीचे दिवस", "Days off")}</button></div>${offText(me) ? `<p class="hint">${offText(me)}</p>` : ""}</article>`;
+}
+const WEEK = [L("सोमवार", "Monday"), L("मंगळवार", "Tuesday"), L("बुधवार", "Wednesday"), L("गुरुवार", "Thursday"), L("शुक्रवार", "Friday"), L("शनिवार", "Saturday"), L("रविवार", "Sunday")];
+function offText(x) {
+  const w = (x.weekly_off || []).map(i => WEEK[i]).join(", "), d = (x.holidays || []).slice(0, 4).map(fmtD).join(", ");
+  return [w && L("साप्ताहिक सुट्टी: ", "Weekly off: ") + w, d && L("सुट्टी: ", "Holidays: ") + d].filter(Boolean).join("<br>");
+}
+function offDialog() {
+  let dates = [...(me.holidays || [])];
+  const d = modal(`<h3>${L("सुट्टीचे दिवस", "Days off")}</h3><p class="sub">${L("या दिवशी ग्राहकांना वेळ आरक्षित करता येणार नाही.", "Customers cannot reserve times on these days.")}</p>
+  <h2 class="sec2">${L("दर आठवड्याला", "Every week")}</h2><div class="days">${WEEK.map((n, i) => `<label class="day"><input type="checkbox" value="${i}" ${me.weekly_off?.includes(i) ? "checked" : ""}> ${n}</label>`).join("")}</div>
+  <h2 class="sec2">${L("ठराविक तारीख", "Specific dates")}</h2><div class="srow"><input id="hd" type="date" aria-label="${L("तारीख", "Date")}"><button type="button" class="ghost mini" id="hadd">${L("जोडा", "Add")}</button></div><div id="hlist"></div><p class="err"></p>
+  <div class="row"><button class="ghost" data-act="close">${L("मागे", "Back")}</button><button class="primary" id="ogo">${L("जतन करा", "Save")}</button></div>`);
+  const paint = () => { $("#hlist", d).innerHTML = dates.map(x => `<button type="button" class="ghost mini" data-x="${x}" aria-label="${L("हटवा", "Remove")}">${fmtD(x)} ✕</button>`).join(" "); $$("#hlist button", d).forEach(b => b.onclick = () => { dates = dates.filter(x => x !== b.dataset.x); paint(); }); };
+  const t = new Date(); $("#hd", d).min = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+  $("#hadd", d).onclick = () => { const v = $("#hd", d).value; if (v && !dates.includes(v)) { dates.push(v); dates.sort(); paint(); } };
+  paint();
+  $("#ogo", d).onclick = async () => {
+    if ($("#hd", d).value) $("#hadd", d).click();  // a date picked but not yet added still counts
+    try { const r = await api("/barber/shop/offdays", "PUT", { weekly: $$(".day input:checked", d).map(i => +i.value), dates }); Object.assign(me, r); d.close(); paintShop(); toast(L("सुट्टीचे दिवस जतन केले", "Days off saved") + (r.affected ? L(` — ${r.affected} ग्राहकांना कळवले`, ` — ${r.affected} customers told`) : "")); refresh(); }
+    catch (x) { $(".err", d).textContent = x.message; }
+  };
+}
+async function walkInDialog() {
+  const [list, sv] = await Promise.all([api("/barber/customers"), api("/barber/services")]);
+  const on = sv.filter(x => x.is_active && x.price);
+  const d = modal(`<form><h3>${L("थेट आलेला ग्राहक", "Walk-in customer")}</h3>
+  <label>${L("आधीचा ग्राहक (ऐच्छिक)", "Existing customer (optional)")}<select name="customer_id"><option value="">${L("— नवीन ग्राहक —", "— New customer —")}</option>${list.filter(c => c.is_active).map(c => `<option value="${c.id}">${esc(c.name)}${c.mobile ? " · " + esc(c.mobile) : ""}</option>`).join("")}</select></label>
+  <div id="wnew"><label>${L("नाव", "Name")}<input name="name" minlength="2" maxlength="80" required></label><label>${L("मोबाईल नंबर (ऐच्छिक)", "Mobile number (optional)")}<input name="mobile" type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}"></label></div>
+  <h2 class="sec2">${L("सेवा", "Services")}</h2><div class="days">${on.map(x => `<label class="day"><input type="checkbox" class="wsv" value="${x.id}"> ${esc(x.name)} · ${rs(x.price)}</label>`).join("") || EMPTY(L("आधी सेवा पानावर सेवा चालू करा.", "First switch on a service on the Services page."))}</div><p class="err"></p>
+  <div class="row"><button type="button" class="ghost" data-act="close">${L("मागे", "Back")}</button><button class="primary">${L("रांगेत जोडा", "Add to queue")}</button></div></form>`);
+  const sel = $("select", d);
+  sel.onchange = () => { $("#wnew", d).hidden = !!sel.value; $("[name=name]", d).required = !sel.value; };
+  $("form", d).onsubmit = async e => {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.target)), ids = $$(".wsv:checked", d).map(i => +i.value);
+    if (!ids.length) { $(".err", d).textContent = L("किमान एक सेवा निवडा", "Choose at least one service"); return; }
+    try { const r = await api("/barber/walkin", "POST", f.customer_id ? { customer_id: +f.customer_id, service_ids: ids } : { name: f.name, mobile: f.mobile, service_ids: ids }); d.close(); toast(L(`${r.name} रांगेत जोडले`, `${r.name} added to the queue`)); refresh(); }
+    catch (x) { $(".err", d).textContent = x.message; }
+  };
 }
 function paintAvail() {
   const el = $("#av"); if (!el) return;
@@ -578,8 +653,9 @@ async function loadHistory() {
 
 /* ---------- customer: home + booking ---------- */
 function customerView() {
-  layout(`<h2 class="hi">${L("नमस्कार,", "Hello,")}<br><span class="gname">${esc(me.name)}</span></h2><p class="lead">${L("तुमच्या आवडत्या न्हाव्याकडे सेवा निवडा आणि रांगेत सामील व्हा किंवा वेळ आरक्षित करा.", "Choose services with your favourite barber, then join the queue or reserve a time.")}</p><div id="mine"></div><div id="stats" class="stats two"></div>`,
+  layout(`<h2 class="hi">${L("नमस्कार,", "Hello,")}<br><span class="gname">${esc(me.name)}</span></h2><p class="lead">${L("तुमच्या आवडत्या न्हाव्याकडे सेवा निवडा आणि रांगेत सामील व्हा किंवा वेळ आरक्षित करा.", "Choose services with your favourite barber, then join the queue or reserve a time.")}</p><div id="pushbar"></div><div id="mine"></div><div id="stats" class="stats two"></div>`,
     `<h2 class="sec">${L("न्हावी निवडा", "Choose a barber")}</h2><div id="barbers">${SKEL}</div>`, nav(CNAV));
+  pushBanner();
   poll(async () => {
     const [m, b] = await Promise.all([api("/my/appointments"), api("/barbers")]);
     if (!$("#mine")) return;
@@ -590,10 +666,10 @@ function customerView() {
     put($("#barbers"), (has ? `<p class="hint">${L("नवीन बुकिंगसाठी आधी सध्याची भेट रद्द करा.", "Cancel your current booking before making a new one.")}</p>` : "") + (b.map(x => bcard(x, has)).join("") || EMPTY(L("तुमच्या न्हाव्याचा QR फोनच्या कॅमेऱ्याने स्कॅन करा, म्हणजे ते येथे दिसतील.", "Scan your barber's QR with your phone camera and they will appear here."))));
   });
 }
-const mineCard = a => a.status === "in_progress" ? `<article class="card mine run"><div class="qring">${ico.today}</div><div class="mt"><p class="k">${L(`${esc(a.barber)} यांच्याकडे`, `With ${esc(a.barber)}`)}</p><p class="big">${L("तुमची सेवा सुरू आहे", "Your service is in progress")}</p><p class="k">${esc(a.items.join(", "))}</p><div class="meta dk"><span>${rs(a.total)}</span><span>${L("अंदाजे", "Approx.")} ${mins(a.duration)}</span><span>${L("सुरू होऊन", "Running for")} <b class="tmr" data-s="${a.elapsed}" data-t="${Date.now()}">${fmtClock(a.elapsed)}</b></span></div></div></article>` : `<article class="card mine"><div class="qring">${a.kind === "queue" ? `<b>${a.pos}</b>` : ico.today}</div><div class="mt"><p class="k">${L(`${esc(a.barber)} यांच्याकडे तुमची भेट`, `Your visit with ${esc(a.barber)}`)}</p><p class="big">${a.kind === "queue" ? (a.pos === 1 ? L("तुम्ही पुढचे आहात", "You are next") : L("रांगेत तुमचा क्रमांक", "Your place in the queue")) : fmtT(a.time) + "<br><span class='k'>" + fmtD(a.date) + "</span>"}</p><p class="k">${esc(a.items.join(", "))}</p>
+const mineCard = a => a.status === "in_progress" ? `<article class="card mine run"><div class="qring">${ico.today}</div><div class="mt"><p class="k">${L(`${esc(a.barber)} यांच्याकडे`, `With ${esc(a.barber)}`)}</p><p class="big">${L("तुमची सेवा सुरू आहे", "Your service is in progress")}</p><p class="k">${esc(a.items.join(", "))}</p><div class="meta dk"><span>${rs(a.total)}</span><span>${L("अंदाजे", "Approx.")} ${mins(a.duration)}</span><span>${L("सुरू होऊन", "Running for")} <b class="tmr" data-s="${a.elapsed}" data-t="${Date.now()}">${fmtClock(a.elapsed)}</b></span></div></div></article>` : `<article class="card mine"><div class="qring">${a.kind === "queue" ? `<b>${a.ahead}</b>` : ico.today}</div><div class="mt"><p class="k">${L(`${esc(a.barber)} यांच्याकडे तुमची भेट`, `Your visit with ${esc(a.barber)}`)}</p><p class="big" aria-live="polite">${a.kind === "queue" ? (a.ahead === 0 ? L("तुम्ही पुढचे आहात", "You are next") : L(`तुमच्या आधी ${a.ahead} जण`, `${a.ahead} ${a.ahead === 1 ? "person" : "people"} before you`)) : fmtT(a.time) + "<br><span class='k'>" + fmtD(a.date) + "</span>"}</p>${a.kind === "queue" && (a.serving || a.ahead_reserved) ? `<p class="k">${[a.serving && L("१ ची सेवा सुरू", "1 being served"), a.ahead_queue && L(`रांगेत ${a.ahead_queue}`, `${a.ahead_queue} in the queue`), a.ahead_reserved && L(`आरक्षित वेळ ${a.ahead_reserved}`, `${a.ahead_reserved} with a reserved time`)].filter(Boolean).join(" · ")}</p>` : ""}<p class="k">${esc(a.items.join(", "))}</p>
   ${a.priority ? `<p class="k"><b>${L("तुम्हाला पहिले प्राधान्य आहे", "You have first priority")}</b></p>` : a.missed ? `<p class="k"><b>${L("दुकान बंद आहे. उघडताच तुम्हाला पहिले प्राधान्य मिळेल.", "The shop is closed. You get first priority when it opens.")}</b></p>` : ""}<div class="meta dk"><span>${rs(a.total)}</span><span>${mins(a.duration)}</span>${a.kind === "queue" && a.wait ? `<span>${L("अंदाजे प्रतीक्षा", "Estimated wait")} ${mins(a.wait)}</span>` : ""}${a.delay >= 5 ? `<span>${L("अंदाजे", "Approx.")} ${fmtT(a.eta)} (${a.delay} ${L("मि. उशीर)", "min late)")}</span>` : ""}</div>${a.kind === "slot" ? `<p class="k">${L("ठरलेल्या वेळेनंतर १५ मिनिटांत सेवा सुरू न झाल्यास भेट कालबाह्य होईल.", "The booking expires if the service does not start within 15 minutes of its time.")}</p>` : ""}<div class="mrow"><button class="light mini" data-act="cancel" data-id="${a.id}">${L("भेट रद्द करा", "Cancel booking")}</button>${a.kind === "slot" ? `<button class="light mini" data-act="preq" data-id="${a.id}">${L("लवकर यायचे आहे?", "Want to come earlier?")}</button>` : ""}</div></div></article>`;
 const bcard = (x, has) => `<article class="card"><div class="top"><div class="id"><span class="av" style="${avs(x.name)}">${ini(x.name)}<i class="dot ${x.is_available ? "on" : ""}"></i></span><div><h3>${esc(x.name)}</h3><p class="sub">${x.shop_open ? L("दुकान उघडे", "Shop open") : L("दुकान बंद", "Shop closed")} · ${fmtT(x.open_time)} ${L("ते", "to")} ${fmtT(x.close_time)}</p><p class="sub">${L("रांगेत", "Queue:")} ${x.queue} ${L("जण", "waiting")}</p>${x.wait ? `<p class="sub">${L("अंदाजे प्रतीक्षा", "Estimated wait")} ${mins(x.wait)}</p>` : ""}${x.lunch_start ? `<p class="sub">${x.on_lunch ? L("सध्या जेवणाची वेळ", "At lunch now") : L("जेवण", "Lunch")}: ${fmtT(x.lunch_start)} – ${fmtT(x.lunch_end)}</p>` : ""}</div></div><span class="chip ${x.is_available ? "ok live" : "off"}">${x.is_available ? L("उपलब्ध", "Available") : L("अनुपलब्ध", "Unavailable")}</span></div>
-  ${x.today_note ? `<p class="hint">${esc(x.today_note)}${L(". पुढच्या दिवसाची वेळ आरक्षित करता येईल.", ". You can reserve a time on a later day.")}</p>` : ""}<div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${!has && x.services ? "" : "disabled"}>${L("सेवा निवडा व बुक करा", "Choose services & book")}</button></div>${x.services ? "" : `<p class="hint">${L("या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.", "This barber has not set up services yet.")}</p>`}</article>`;
+  ${offText(x) ? `<p class="hint">${offText(x)}</p>` : ""}${x.today_note ? `<p class="hint">${esc(x.today_note)}${L(". पुढच्या दिवसाची वेळ आरक्षित करता येईल.", ". You can reserve a time on a later day.")}</p>` : ""}<div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${!has && x.services ? "" : "disabled"}>${L("सेवा निवडा व बुक करा", "Choose services & book")}</button></div>${x.services ? "" : `<p class="hint">${L("या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.", "This barber has not set up services yet.")}</p>`}</article>`;
 
 async function openBook(d) {
   const list = await api(`/barbers/${d.id}/services`);
@@ -651,6 +727,8 @@ const acts = {
   shopClose: () => { if (confirm(L("दुकान बंद करायचे का? सुरू असलेली सेवा पूर्ण नोंदवली जाईल.", "Close the shop? The service in progress will be marked complete."))) run(() => shopCall("close", L("दुकान बंद केले", "Shop closed"))); },
   shopOff: () => { if (confirm(L("आज सुट्टी नोंदवायची का? आजच्या बुकिंग असलेल्या ग्राहकांना कळवले जाईल.", "Mark today as a holiday? Customers booked today will be told."))) run(() => shopCall("close", L("आज सुट्टी नोंदवली", "Holiday recorded"))); },
   shopHours: hoursDialog,
+  offDays: offDialog,
+  walkin: () => run(walkInDialog),
   cEdit: d => { const p = people.find(x => x.id == d.id); ask(L("बदल करा", "Edit"), [F.name(p.name), F.mobile(p.mobile || "")], L("जतन करा", "Save"), async v => { await api(`${d.base}/${d.id}`, "PATCH", v); refresh(); }); },
   cPass: d => ask(L("नवीन पासवर्ड (ग्राहकाला टाकायला द्या)", "New password (let the customer type it)"), [{ name: "password", label: L("नवीन पासवर्ड", "New password"), value: "", attrs: 'required type="password" minlength="6" maxlength="64" autocomplete="new-password"' }], L("जतन करा", "Save"), async v => { await api(`${d.base}/${d.id}`, "PATCH", v); toast(L("पासवर्ड बदलला", "Password changed")); refresh(); }),
   upiEdit: () => ask("UPI ID", [{ name: "upi_id", label: L("UPI ID (उदा. name@ybl)", "UPI ID (e.g. name@ybl)"), value: barberQR?.upi_id || "", attrs: 'required autocapitalize="none" maxlength="100"' }, { name: "upi_name", label: L("नाव (ऐच्छिक)", "Name (optional)"), value: barberQR?.upi_name || "", attrs: 'maxlength="80"' }], L("जतन करा", "Save"), async v => { await api("/barber/upi", "PUT", { upi_id: v.upi_id, upi_name: v.upi_name || null }); toast(L("UPI ID जतन केला", "UPI ID saved")); refresh(); }),
@@ -665,11 +743,15 @@ const acts = {
   creject: (d, b) => { if (confirm(L("हे पेमेंट मिळाले नाही असे नोंदवायचे का?", "Record that this payment was not received?"))) run(async () => { await api(`/barber/claims/${d.id}/reject`, "POST", {}); await leave(b); toast(L("ग्राहकाला कळवले", "Customer told")); refresh(); }); },
   eye: (d, b) => { const i = b.parentElement.querySelector("input"), show = i.type === "password"; i.type = show ? "text" : "password"; b.innerHTML = show ? ico.eyeoff : ico.eye; b.setAttribute("aria-label", show ? L("पासवर्ड लपवा", "Hide password") : L("पासवर्ड दाखवा", "Show password")); i.focus(); i.setSelectionRange(i.value.length, i.value.length); },
   install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice.catch(() => {}); deferredInstall = null; paintInstall(); },
-  logout: () => run(async () => { await api("/logout", "POST"); me = null; stopNotif(); go("/login", true); }),
+  logout: () => run(async () => { await disablePush(); await api("/logout", "POST"); me = null; stopNotif(); go("/login", true); }),
   close: () => $("dialog[open]:last-of-type")?.close(),
   copy: d => navigator.clipboard?.writeText(d.v).then(() => toast(L("कोड कॉपी झाला", "Copied"))),
   bell: bellDialog,
-  perm: () => Notification.requestPermission().then(p => { toast(p === "granted" ? L("फोन सूचना चालू झाल्या", "Phone notifications turned on") : L("सूचना बंद आहेत", "Notifications are off"), p !== "granted"); $("dialog[open]")?.close(); }),
+  perm: () => Notification.requestPermission().then(async p => {
+    const ok = p === "granted" && await enablePush();
+    toast(ok ? L("फोन सूचना चालू झाल्या", "Phone notifications turned on") : L("सूचना चालू होऊ शकल्या नाहीत", "Could not turn on notifications"), !ok);
+    $("dialog[open]")?.close(); pushBanner();
+  }),
   pAdd: d => ask(`${L("नवीन", "New")} ${NOUN[d.base]}`, [F.name(""), F.user("")], L("जोडा", "Add"), async v => { await api(d.base, "POST", v); refresh(); }),
   pEdit: d => { const p = people.find(x => x.id == d.id); ask(L("बदल करा", "Edit"), [F.name(p.name), F.user(p.username)], L("जतन करा", "Save"), async v => { await api(`${d.base}/${d.id}`, "PATCH", v); refresh(); }); },
   pToggle: d => run(async () => { await api(`${d.base}/${d.id}`, "PATCH", { is_active: d.on === "1" }); refresh(); }),

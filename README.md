@@ -61,6 +61,8 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - The queue and reserved times share one timeline: queue waits skip over reservations and lunch, and a time already needed by the queue cannot be reserved by a customer.
 - After 8 wrong passwords a login is locked for 15 minutes. The admin can reset any customer's password. A customer who owes money cannot be deleted.
 - A service completed automatically at closing can be marked **सेवा झाली नाही** (no bill).
+- **Walk-ins:** *आज* page > **थेट आलेला ग्राहक जोडा** adds someone to the queue with just a name (mobile optional). If they later register by QR with that mobile, their history comes with them.
+- **Days off:** weekly offs and dates are set under **सुट्टीचे दिवस**. Times cannot be reserved on them; customers already booked are notified. Opening the shop on such a day overrides it.
 - The queue is open only while the shop is open. Time slots can be reserved in advance.
 - **First priority:** a booking the shop could not serve is kept. At the next opening it gets the earliest time; other bookings move only if they collide, and everyone affected is notified. A booking up to 10 minutes past its time does not count as missed.
 - On a sleeping free Render service, closing is applied (with the correct closing time) on the next request.
@@ -75,3 +77,12 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 
 ## Themes
 `static/style.css` is the black-and-gold luxury theme. The earlier multicolour theme is kept as `static/themes/multicolor.css`: to use it, copy that file over `static/style.css` (the page markup is the same) and bump the `?v=` number in `static/index.html`.
+
+## Phone notifications and live queue
+
+- Customers and barbers tap **Turn on notifications** once on each phone. Messages then arrive even when the app is closed. Android: Chrome works directly. iPhone (iOS 16.4+): first add the app to the home screen (Share -> Add to Home Screen) and turn notifications on from there.
+- Push needs HTTPS (Render is fine; `http://localhost` also works for testing, a plain `http://192.168.x.x` address does not).
+- No keys to set up: they are created on first use and stored in the database.
+- The admin sets how early the "your turn is near" message is sent (Website page, 5 to 60 minutes; default 5).
+- The customer's screen shows how many people are before them and updates by itself. This assumes one server process (the default).
+- **Render free plan:** the server sleeps when nobody is using it, and a sleeping server sends no reminders. Add a free uptime monitor (for example UptimeRobot) that opens `https://<your-app>/healthz` every 5 minutes.
