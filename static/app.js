@@ -520,7 +520,7 @@ function lunchDialog() {
   <div class="row"><button class="ghost" data-act="close">${L("मागे", "Back")}</button><button class="primary" id="lgo">${L("जतन करा", "Save")}</button></div>
   ${me.lunch_start ? `<button class="link" id="lclr" style="margin-top:14px;color:var(--muted)">${L("जेवणाची वेळ काढून टाका", "Remove lunch time")}</button>` : ""}`);
   const save = async body => {
-    try { const r = await api("/barber/lunch", "PUT", body); Object.assign(me, r); d.close(); paintLunch(); toast(body.start ? L("जेवणाची वेळ जतन केली", "Lunch time saved") + (r.conflicts ? ` ${L("— या वेळेत", "— there are already")} ${r.conflicts} ${L("भेटी आधीच आहेत, त्या स्वतः बदला", "visits in this time; please move them")}` : "") : L("जेवणाची वेळ काढली", "Lunch time removed")); refresh(); }
+    try { const r = await api("/barber/lunch", "PUT", body); Object.assign(me, r); d.close(); paintLunch(); toast(body.start ? L("जेवणाची वेळ जतन केली", "Lunch time saved") + (r.conflicts ? ` ${L("— या वेळेतील", "—")} ${r.conflicts} ${L("भेटींच्या ग्राहकांना वेळ बदलायला कळवले", "affected customers were asked to change their time")}` : "") : L("जेवणाची वेळ काढली", "Lunch time removed")); refresh(); }
     catch (x) { $(".err", d).textContent = x.message; }
   };
   $("#lgo", d).onclick = () => save({ start: $("#ls", d).value, end: $("#le", d).value });
@@ -553,7 +553,7 @@ function hoursDialog() {
   const d = modal(`<h3>${L("दुकानाची वेळ", "Shop hours")}</h3><p class="sub">${L("रोज उघडण्याची आणि बंद होण्याची वेळ. बंद होण्याच्या वेळी दुकान आपोआप बंद होते आणि सुरू असलेली सेवा पूर्ण नोंदवली जाते.", "Daily opening and closing times. At closing time the shop closes by itself and the service in progress is marked complete.")}</p>
   <label>${L("उघडण्याची वेळ", "Opening time")}<input id="ho" type="time" value="${me.open_time}"></label><label>${L("बंद होण्याची वेळ", "Closing time")}<input id="hc" type="time" value="${me.close_time}"></label><p class="err"></p><div class="row"><button class="ghost" data-act="close">${L("मागे", "Back")}</button><button class="primary" id="hgo">${L("जतन करा", "Save")}</button></div>`);
   $("#hgo", d).onclick = async () => {
-    try { const r = await api("/barber/shop/hours", "PUT", { open: $("#ho", d).value, close: $("#hc", d).value }); Object.assign(me, r); d.close(); paintShop(); toast(L("वेळ जतन केली", "Hours saved") + (r.conflicts ? ` — ${r.conflicts} ${L("भेटी या वेळेबाहेर आहेत, त्या बदला", "visits are outside these hours; please move them")}` : "")); refresh(); }
+    try { const r = await api("/barber/shop/hours", "PUT", { open: $("#ho", d).value, close: $("#hc", d).value }); Object.assign(me, r); d.close(); paintShop(); toast(L("वेळ जतन केली", "Hours saved") + (r.conflicts ? ` — ${r.conflicts} ${L("भेटी या वेळेत बसत नाहीत, ग्राहकांना कळवले", "visits no longer fit; customers were told")}` : "")); refresh(); }
     catch (x) { $(".err", d).textContent = x.message; }
   };
 }
@@ -824,7 +824,7 @@ const acts = {
   pEdit: d => { const p = people.find(x => x.id == d.id); ask(L("बदल करा", "Edit"), [F.name(p.name), F.user(p.username)], L("जतन करा", "Save"), async v => { await api(`${d.base}/${d.id}`, "PATCH", v); refresh(); }); },
   pToggle: d => run(async () => { await api(`${d.base}/${d.id}`, "PATCH", { is_active: d.on === "1" }); refresh(); }),
   pCode: d => { if (d.reg === "1" && !confirm(L("पासवर्ड रीसेट करायचा? जुना पासवर्ड बंद होईल आणि नवीन नोंदणी कोड मिळेल.", "Reset the password? The old one stops working and you get a new registration code."))) return; run(async () => { await api(`${d.base}/${d.id}/code`, "POST"); refresh(); }); },
-  pDel: (d, b) => { if (confirm(L("हे कायमचे हटवायचे का? त्यांच्या सर्व भेटी व हिशोबही हटतील.", "Delete permanently? All their visits and accounts are deleted too."))) run(async () => { await api(`${d.base}/${d.id}`, "DELETE"); await leave(b); refresh(); }); },
+  pDel: (d, b) => { if (confirm(L("हे कायमचे हटवायचे का? त्यांच्या सर्व भेटी व हिशोबही हटतील.", "Delete permanently? All their visits and accounts are deleted too.") + (d.base === "/admin/barbers" ? L(" बुकिंग असलेल्या ग्राहकांना रद्द झाल्याचे कळवले जाईल.", " Customers with bookings will be told they are cancelled.") : ""))) run(async () => { await api(`${d.base}/${d.id}`, "DELETE"); await leave(b); refresh(); }); },
   avail: () => run(async () => { const was = me.is_available; me.is_available = !was; paintAvail(); try { me.is_available = (await api("/barber/availability", "PATCH", { is_available: !was })).is_available; } catch (e) { me.is_available = was; throw e; } finally { paintAvail(); } }),
   start: d => run(async () => { await api(`/appointments/${d.id}/start`, "POST", {}); toast(L("भेट स्वीकारली, वेळ मोजला जात आहे", "Visit accepted; timing started")); refresh(); }),
   done: d => billDialog(byId[d.id]),

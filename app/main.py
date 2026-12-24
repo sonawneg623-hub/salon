@@ -182,6 +182,7 @@ class Appointment(Base):
     prepone_req_at = Column(DateTime)  # when the customer last asked to come earlier
     priority = Column(Boolean, default=False)  # the shop could not serve this booking: first in line at the next opening
     reminded = Column(String(20))  # which time the "your turn is near" message was already sent for
+    missed_on = Column(String(10))  # the day a booking got first priority because it could not be served
     waiting_on = Column(Integer)  # the over-running service this customer has been asked to wait for
     walkin_at = Column(DateTime)  # set when the barber put a walk-in straight into a time
     pay_pending = Column(Boolean, default=False)  # completed automatically at closing; the barber has not recorded money yet
@@ -257,7 +258,7 @@ class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
-                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)", "waiting_on": "INTEGER", "walkin_at": "TIMESTAMP"},
+                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)", "waiting_on": "INTEGER", "missed_on": "VARCHAR(10)", "walkin_at": "TIMESTAMP"},
     "payments": {"note": "VARCHAR(100)"},
     "services": {"name_en": "VARCHAR(40)"},
     "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
@@ -1167,7 +1168,15 @@ def recode_barber(pid: int, who=Depends(need("admin")), db=Depends(get_db)):
 
 @app.delete("/api/admin/barbers/{pid}")
 def remove_barber(pid: int, who=Depends(need("admin")), db=Depends(get_db)):
-    delete_user(db, admin_barber(db, pid))
+    p = admin_barber(db, pid)
+    owed = balances(db, p.id)
+    n = sum(1 for (cid,) in db.query(Link.customer_id).filter(Link.barber_id == p.id) if owed(cid) > 0)
+    if n:
+        raise HTTPException(400, L(f"{n} ग्राहकांची उधारी बाकी आहे, त्यामुळे हटवता येत नाही. त्याऐवजी 'निष्क्रिय करा' वापरा",
+                                   f"{n} customers still owe money, so this barber cannot be deleted. Use 'Deactivate' instead"))
+    cancel_booked(db, p)  # customers are told before the records go
+    db.flush()
+    delete_user(db, p)
     db.commit()
     return {"ok": True}
 
@@ -1232,8 +1241,35 @@ def remove_customer(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     return {"ok": True}
 
 
+def unfit(db, bar):  # booked visits that the shop's hours or lunch break no longer have room for
+    today, out = now().date().isoformat(), {}
+    opens, closes = (hhmm(x) for x in hours(bar))
+    plan = today_queue_plan(db, bar)[0]
+    for a in db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all():
+        if a.kind == "queue":
+            if a.id in plan and plan[a.id][0] >= closes:
+                out[a.id] = a
+        elif a.slot_date >= today:
+            start = hhmm(a.slot_time)
+            lunch = bar.lunch_start and bar.lunch_end and start < hhmm(bar.lunch_end) and start + (a.duration_min or SLOT_MIN) > hhmm(bar.lunch_start)
+            if start < opens or start + (a.duration_min or SLOT_MIN) > closes or lunch:
+                out[a.id] = a
+    return out
+
+
+def tell_unfit(db, bar, before):
+    db.info.pop("memo", None)  # the plan depends on the hours that just changed
+    after = unfit(db, bar)
+    for a in (x for i, x in after.items() if i not in before):
+        notify(db, a.customer_id, lambda: (L("कृपया तुमची वेळ बदला", "Please change your time"),
+            L(f"{bar.name} यांनी दुकानाची वेळ किंवा जेवणाची वेळ बदलली आहे. " + (f"तुमची {fmt_slot(a.slot_date, a.slot_time)} ची भेट आता त्यात बसत नाही." if a.kind == "slot" else "आज बंद होण्यापूर्वी तुमचा नंबर येणार नाही.") + " ॲपमध्ये 'वेळ बदला' दाबा.",
+              f"{bar.name} changed the shop hours or lunch break. " + (f"Your visit at {fmt_slot(a.slot_date, a.slot_time)} no longer fits." if a.kind == "slot" else "Your turn will not come before closing today.") + " Tap 'Change time' in the app.")), "reschedule")
+    return len(after)
+
+
 @app.put("/api/barber/lunch")
 def set_lunch(b: LunchIn, u=Depends(need("barber")), db=Depends(get_db)):
+    before = unfit(db, u)
     if b.start is None and b.end is None:
         u.lunch_start = u.lunch_end = None
     else:
@@ -1244,7 +1280,7 @@ def set_lunch(b: LunchIn, u=Depends(need("barber")), db=Depends(get_db)):
         if hhmm(b.end) - hhmm(b.start) > 240:
             raise HTTPException(400, L("जेवणाची वेळ ४ तासांपेक्षा जास्त नको", "Lunch cannot be longer than 4 hours"))
         u.lunch_start, u.lunch_end = b.start, b.end
-    conflicts = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot") if any(in_lunch(u, x) for x in (span(slot_times(u), a.slot_time, a.duration_min) or [])))
+    conflicts = tell_unfit(db, u, before)
     db.commit()
     return dict(person(u), conflicts=conflicts)
 
@@ -1552,7 +1588,7 @@ def hold(db, a, d, s):
 def mark_missed(db, bar, appts):
     for a in appts:
         if not a.priority:
-            a.priority = True
+            a.priority, a.missed_on = True, now().date().isoformat()
             notify(db, a.customer_id, lambda: (L("तुम्हाला पहिले प्राधान्य", "You have first priority"),
             L(f"{bar.name} यांचे दुकान तुमच्या भेटीच्या वेळी उघडे नव्हते. भेट रद्द झालेली नाही: दुकान पुन्हा उघडताच तुम्हाला सर्वप्रथम वेळ मिळेल.",
               f"{bar.name}'s shop was not open at your time. Your booking is not cancelled: you get the first time when the shop reopens.")), "reschedule")
@@ -1625,6 +1661,23 @@ def chair_free(db, bar, run_id):  # tell whoever was asked to wait that they can
         notify(db, a.customer_id, lambda: (L("खुर्ची मोकळी झाली", "The slot is free now"),
             L(f"{bar.name} आता मोकळे आहेत. " + ("कृपया लगेच या." if not i else "तुमच्या आधी आरक्षित वेळेचा ग्राहक आहे, त्यानंतर तुमचा नंबर आहे."),
               f"{bar.name} is free now. " + ("Please come right away." if not i else "A customer with a reserved time is ahead of you; you are after them."))), "reminder")
+
+
+def expire_stale(db, bar):
+    """A missed queue customer keeps first place for the next day the shop opens. If that day also passes, or
+    the shop stays shut for a week, the entry ends so it cannot wait for ever."""
+    today = now().date()
+    for a in db.query(Appointment).filter_by(barber_id=bar.id, status="booked", kind="queue").all():
+        if not a.priority:
+            continue
+        if not a.missed_on:  # entries from before this rule
+            a.missed_on = today.isoformat()
+        elif (bar.opened_on and a.missed_on < bar.opened_on < today.isoformat()) or a.missed_on <= (today - timedelta(days=7)).isoformat():
+            a.status, a.completed_at, a.cancel_reason = "expired", now(), "रांगेची मुदत संपली"
+            notify(db, a.customer_id, lambda: (L("तुमची भेट कालबाह्य झाली", "Your booking expired"),
+                L(f"{bar.name} यांच्या रांगेतील तुमची जुनी नोंद संपली आहे. कृपया नवीन बुकिंग करा.",
+                  f"Your old place in {bar.name}'s queue has ended. Please book again.")), "cancel")
+    db.flush()
 
 
 def remind(db, bar, n):
@@ -1706,6 +1759,7 @@ def sweep(force=False):
                         expire_overdue(db, bar, n)
                         ask_to_wait(db, bar)
                         remind(db, bar, n)
+                expire_stale(db, bar)
                 late = []
                 for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot",
                                                       Appointment.priority.isnot(True), Appointment.slot_date <= n.date().isoformat()):
@@ -1780,6 +1834,7 @@ def shop_open_(u=Depends(need("barber")), db=Depends(get_db)):
         return dict(person(u), moved=0)
     if n >= close_dt(u, n.date()):
         raise HTTPException(400, L("आजची दुकान बंद होण्याची वेळ झाली आहे. आधी बंद होण्याची वेळ बदला", "It is past today's closing time. Change the closing time first"))
+    expire_stale(db, u)  # before today replaces the record of the last day the shop was open
     if u.opened_on != n.date().isoformat():
         u.opened_on, u.opened_at = n.date().isoformat(), n.strftime("%H:%M")
     u.shop_open, u.is_available, u.closed_on, u.last_open = True, True, None, n
@@ -1805,10 +1860,9 @@ def shop_hours(b: HoursIn, u=Depends(need("barber")), db=Depends(get_db)):
         raise HTTPException(400, L("बंद होण्याची वेळ उघडण्याच्या वेळेनंतरची असावी", "Closing time must be after opening time"))
     if u.shop_open and hhmm(b.close) <= minute_now():
         raise HTTPException(400, L("दुकान आत्ताच बंद करायचे असल्यास 'दुकान बंद करा' दाबा", "To close the shop now, tap 'Close shop'"))
+    before = unfit(db, u)
     u.open_time, u.close_time = b.open, b.close
-    today = now().date().isoformat()
-    outside = sum(1 for a in db.query(Appointment).filter_by(barber_id=u.id, status="booked", kind="slot")
-                  if a.slot_date >= today and not b.open <= a.slot_time < b.close)
+    outside = tell_unfit(db, u, before)
     db.commit()
     sweep(True)
     db.refresh(u)
@@ -1980,6 +2034,9 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     db.flush()
     if b.kind == "slot":
         hold(db, a, d, s)
+    notify(db, bar.id, lambda: (L("नवीन बुकिंग", "New booking"),
+        L(f"{u.name}: {', '.join(item_name(i) for i in items)}. " + (f"वेळ {fmt_slot(a.slot_date, a.slot_time)}." if a.kind == "slot" else "रांगेत सामील झाले."),
+          f"{u.name}: {', '.join(item_name(i) for i in items)}. " + (f"Time {fmt_slot(a.slot_date, a.slot_time)}." if a.kind == "slot" else "Joined the queue."))), "booking")
     try:
         db.commit()
     except IntegrityError:
