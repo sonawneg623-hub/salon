@@ -384,3 +384,9 @@ a,button,label,input,select{touch-action:manipulation;-webkit-tap-highlight-colo
 #boot i{width:30px;height:30px;border-radius:50%;border:3px solid var(--gold);border-right-color:transparent;animation:rot .8s linear infinite}
 #boot p{animation:fade .5s ease 2s both}
 #offline{position:fixed;left:50%;top:calc(8px + env(safe-area-inset-top));transform:translateX(-50%);z-index:150;width:max-content;max-width:92vw;padding:8px 16px;border-radius:99px;background:#2a1f07;border:1px solid var(--gold);color:var(--gold-hi);font-size:.85rem;pointer-events:none}
+
+/* how many are ahead, before booking */
+.ahead{display:flex;align-items:center;gap:12px;margin:12px 0 4px;padding:10px 14px;border:1px solid var(--line);border-radius:16px;background:rgba(227,191,104,.07)}
+.ahead>b{font-family:var(--num);font-size:2rem;line-height:1;min-width:1.6ch;text-align:center;color:var(--gold-hi)}
+.ahead>div{flex:1;min-width:0}.ahead p{margin:0;font-weight:600}.ahead small{color:var(--muted)}
+.ahead .chip{flex:none}

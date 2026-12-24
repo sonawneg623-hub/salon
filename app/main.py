@@ -1037,6 +1037,16 @@ def people_ahead(db, a):  # everyone who will be served before this queue custom
     return dict(ahead=queue + serving + reserved, ahead_queue=queue, serving=serving, ahead_reserved=reserved)
 
 
+def ahead_if_joining(db, bar, start):
+    """Who would be served before a customer joining the queue now (start = the time they would get the chair)."""
+    today = now().date().isoformat()
+    rows = booked_rows(db, bar.id)
+    queue = sum(1 for a in rows if a.kind == "queue")
+    reserved = sum(1 for a in rows if a.kind == "slot" and a.slot_date == today and hhmm(a.slot_time) < start)
+    serving = 1 if running_now(db, bar.id) else 0
+    return dict(ahead=serving + queue + reserved, serving=serving, ahead_queue=queue, ahead_reserved=reserved)
+
+
 def appt_out(db, a, customer=False, barber=False, etas=None):
     total, paid, pending = a.total or 0, (paid_of(db, a) if a.status == "completed" else 0), bool(a.pay_pending)
     d = dict(id=a.id, kind=a.kind, status=a.status, date=a.slot_date, time=a.slot_time, items=[item_name(i) for i in items_of(a)], lines=[dict(i, name=item_name(i)) for i in items_of(a)],
@@ -1569,12 +1579,17 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
         note = today_blocked(db, bar) if u.role == "customer" or not bar.shop_open else None
     if is_off(bar, date.fromisoformat(d)):
         note = L("या दिवशी सुट्टी आहे", "The shop is closed on this day")
+    before = [hhmm(a.slot_time) for a in db.query(Appointment).filter(Appointment.barber_id == barber_id, Appointment.status == "booked", Appointment.kind == "slot",
+                                                                      Appointment.slot_date == d, Appointment.id != (exclude or 0))]
+    if d == dates[0]:  # today the queue and the customer in the chair come first too
+        before += [start for i, (start, _) in today_queue_plan(db, bar)[0].items() if i != exclude]
+        before += [0] if running_now(db, barber_id) else []
     for i, t in enumerate(ts):
         if d == dates[0] and t <= cur:
             continue  # past times are not listed
         s = ts[i:i + n]
         free = not note and len(s) == n and not any(x in held for x in s) and not any(in_lunch(bar, x) for x in s) and t >= busy_until and not meets_queue(queued, hhmm(t), n * SLOT_MIN)
-        out.append(dict(time=t, free=free, lunch=in_lunch(bar, t)))
+        out.append(dict(time=t, free=free, lunch=in_lunch(bar, t), ahead=sum(1 for x in before if x < hhmm(t))))
     return dict(dates=dates, date=d, slots=out, note=note, lunch=[bar.lunch_start, bar.lunch_end] if bar and bar.lunch_start and bar.lunch_end else None)
 
 
@@ -1991,10 +2006,11 @@ def barbers(u=Depends(need("customer")), db=Depends(get_db)):
     for b in db.query(User).filter(User.role == "barber", User.id.in_(mine_ids), User.is_active == True, User.password_hash.isnot(None)).order_by(User.name):  # noqa: E712
         q = db.query(Appointment).filter_by(barber_id=b.id, kind="queue", status="booked").all()
         shortest = db.query(func.min(Service.duration_min)).filter(Service.barber_id == b.id, Service.is_active == True, Service.price > 0).scalar()  # noqa: E712
-        wait = max(0, today_queue_plan(db, b, shortest)[1] - minute_now())
+        start = today_queue_plan(db, b, shortest)[1]
+        wait = max(0, start - minute_now())
         n = db.query(Service).filter(Service.barber_id == b.id, Service.is_active == True, Service.price > 0).count()  # noqa: E712
         blocked = today_blocked(db, b)
-        out.append(dict(**shop_info(b), id=b.id, name=b.name, is_available=bool(b.shop_open and not blocked), full=day_full(db, b), today_note=blocked, queue=len(q), wait=wait, services=n, lunch_start=b.lunch_start, lunch_end=b.lunch_end, on_lunch=lunch_left(b) > 0))
+        out.append(dict(**shop_info(b), **ahead_if_joining(db, b, start), id=b.id, name=b.name, is_available=bool(b.shop_open and not blocked), full=day_full(db, b), today_note=blocked, queue=len(q), wait=wait, services=n, lunch_start=b.lunch_start, lunch_end=b.lunch_end, on_lunch=lunch_left(b) > 0))
     return out
 
 
