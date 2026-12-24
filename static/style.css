@@ -330,3 +330,44 @@ button.gold.wide{width:100%}
 .pushcard{display:flex;flex-direction:column;gap:12px}
 .pushcard button{width:100%}
 label select{display:block;width:100%;font:inherit;color:var(--ink);background:#0b0b0b;border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-top:6px}
+
+/* ---------- motion ---------- */
+/* saving: gold line on top, spinner on the tapped button */
+.saving::after{content:"";position:fixed;top:0;left:0;height:3px;width:40%;z-index:200;background:linear-gradient(90deg,transparent,var(--gold-hi),transparent);animation:travel .9s ease-in-out infinite}
+@keyframes travel{from{transform:translateX(-100%)}to{transform:translateX(260%)}}
+button.busy{pointer-events:none}
+button.busy:not(.sw)::after{content:"";width:15px;height:15px;flex:none;border-radius:50%;border:2px solid currentColor;border-right-color:transparent;animation:rot .7s linear .15s infinite}
+/* list changes */
+.card.enter,.note.enter{animation:rise .5s var(--ease) both}
+.card.bump{animation:bump .9s var(--ease)}
+@keyframes bump{35%{box-shadow:0 0 0 2px var(--gold-hi),0 0 34px -6px rgba(227,191,104,.9);transform:scale(1.012)}}
+.leaving{animation:out .3s var(--ease) forwards!important;overflow:hidden;pointer-events:none}
+.count{display:inline-block}
+/* the customer's turn has come */
+.mine.next{animation:turn 2s ease-in-out infinite}
+@keyframes turn{50%{box-shadow:0 0 0 5px rgba(246,226,160,.35),0 0 54px -4px rgba(227,191,104,.95)}}
+/* sheets and dialogs leave the way they came */
+dialog{transition:opacity .24s ease,transform .24s var(--ease),display .24s allow-discrete,overlay .24s allow-discrete}
+dialog:not([open]){opacity:0;transform:translateY(48px);pointer-events:none}
+.svc:active{transform:scale(.98)}
+.svc.on .tick{animation:tick .3s var(--ease)}
+@keyframes tick{50%{transform:scale(1.25)}}
+.toast.bye{opacity:0;transform:translate(-50%,14px);transition:.28s ease}
+.bell.ring svg{animation:ring .9s ease;transform-origin:50% 10%}
+@keyframes ring{20%{transform:rotate(18deg)}40%{transform:rotate(-15deg)}60%{transform:rotate(9deg)}80%{transform:rotate(-5deg)}}
+.reveal{opacity:0;transform:translateY(16px)}
+.reveal.seen{opacity:1;transform:none;transition:opacity .5s var(--ease),transform .5s var(--ease);transition-delay:calc(var(--i) * 90ms)}
+/* page to page */
+#app[data-vt] main,#app[data-vt] .hero2 :is(.hi,.lead,#av,.stats,#mine),#app[data-vt] .sheet,#app[data-vt] .herologo img{animation:none}
+html[data-dir] main{view-transition-name:page}
+html[data-dir] .hdr{view-transition-name:hdr}
+html[data-dir] .nav{view-transition-name:tabs}
+html[data-dir] .nav a.on .ic{view-transition-name:pill}
+::view-transition-old(page){animation:.18s ease both vt-out}
+::view-transition-new(page){animation:.34s var(--ease) both vt-in}
+::view-transition-group(pill){animation-duration:.36s;animation-timing-function:var(--ease)}
+html[data-dir=back]::view-transition-new(page){animation-name:vt-in-back}
+@keyframes vt-out{to{opacity:0}}
+@keyframes vt-in{from{opacity:0;transform:translateX(36px)}}
+@keyframes vt-in-back{from{opacity:0;transform:translateX(-36px)}}
+@media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none}}

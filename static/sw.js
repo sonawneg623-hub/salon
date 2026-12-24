@@ -1,5 +1,5 @@
-const V = "faded-v21";
-const SHELL = ["/", "/static/style.css?v=21", "/static/app.js?v=21", "/static/manifest.json", "/static/logo-gold.webp", "/static/emblem.webp", "/static/icon-192.png"];
+const V = "faded-v22";
+const SHELL = ["/", "/static/style.css?v=22", "/static/motion.js?v=22", "/static/app.js?v=22", "/static/manifest.json", "/static/logo-gold.webp", "/static/emblem.webp", "/static/icon-192.png"];
 self.addEventListener("install", e => { e.waitUntil(caches.open(V).then(c => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener("activate", e => {
   e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k)))));
