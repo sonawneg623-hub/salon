@@ -180,7 +180,7 @@ dialog h3{font-family:var(--serif);font-weight:400;font-size:1.35rem;color:var(-
 .slots{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0}
 .slots button{flex-direction:column;gap:0;min-height:56px;padding:0 4px;line-height:1.25;background:rgba(255,255,255,.035);border-color:var(--line);animation:rise .35s var(--ease) both;animation-delay:calc(var(--i)*16ms)}
 .slots small{font-size:.72rem;color:var(--muted)}.slots b{font-family:var(--num);font-size:1rem}
-.slots button:hover:not(:disabled){border-color:var(--gold);background:rgba(227,191,104,.1)}
+.slots button:hover:not(:disabled):not(.pick){border-color:var(--gold);background:rgba(227,191,104,.1)}
 .slots button.pick{background:var(--goldg);border-color:transparent;color:var(--black);box-shadow:0 12px 22px -10px rgba(227,191,104,.95)}.slots button.pick small{color:rgba(22,17,10,.75)}
 .slots button:disabled{background:rgba(255,255,255,.015);border-color:var(--line2)}.slots button:disabled b{text-decoration:line-through}
 .svlist{display:grid;gap:8px}
@@ -371,3 +371,8 @@ html[data-dir=back]::view-transition-new(page){animation-name:vt-in-back}
 @keyframes vt-in{from{opacity:0;transform:translateX(36px)}}
 @keyframes vt-in-back{from{opacity:0;transform:translateX(-36px)}}
 @media (prefers-reduced-motion:reduce){.reveal{opacity:1;transform:none}}
+
+/* freed times and waiting note */
+.card.freed{display:flex;align-items:center;justify-content:space-between;gap:12px;border-style:dashed;border-color:var(--gold)}
+.card.freed h3{margin:0}
+.mine .k.late{margin:8px 0;padding:8px 10px;border-radius:12px;background:rgba(22,17,10,.14);color:var(--black);font-weight:600}

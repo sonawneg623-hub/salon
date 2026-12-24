@@ -86,3 +86,10 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - The admin sets how early the "your turn is near" message is sent (Website page, 5 to 60 minutes; default 5).
 - The customer's screen shows how many people are before them and updates by itself. This assumes one server process (the default).
 - **Render free plan:** the server sleeps when nobody is using it, and a sleeping server sends no reminders. Add a free uptime monitor (for example UptimeRobot) that opens `https://<your-app>/healthz` every 5 minutes.
+
+## Cancellations, delays and time changes
+
+- A customer cancelling or changing time alerts the barber at once. The old time is freed immediately.
+- Today's given-up times appear under **Freed times** on the barber's Today page; **Add walk-in** puts a customer straight into one. The walk-in form also has a **When** choice (queue or a free time).
+- When a service runs past its estimated time, the next customer (queue no. 1, and any reserved customer who is due) is asked to wait, and is told again as soon as the chair is free.
+- Customers can tap **Change time** on their booking until the service starts.

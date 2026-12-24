@@ -180,6 +180,8 @@ class Appointment(Base):
     prepone_req_at = Column(DateTime)  # when the customer last asked to come earlier
     priority = Column(Boolean, default=False)  # the shop could not serve this booking: first in line at the next opening
     reminded = Column(String(20))  # which time the "your turn is near" message was already sent for
+    waiting_on = Column(Integer)  # the over-running service this customer has been asked to wait for
+    walkin_at = Column(DateTime)  # set when the barber put a walk-in straight into a time
     pay_pending = Column(Boolean, default=False)  # completed automatically at closing; the barber has not recorded money yet
 
 
@@ -191,6 +193,15 @@ class SlotHold(Base):  # one row per occupied slot; the unique key makes double-
     slot_date = Column(String(10), nullable=False)
     slot_time = Column(String(5), nullable=False)
     __table_args__ = (UniqueConstraint("barber_id", "slot_date", "slot_time", name="uq_hold"),)
+
+
+class FreedSlot(Base):  # a time that was given up today, offered to the barber for a walk-in
+    __tablename__ = "freed_slots"
+    id = Column(Integer, primary_key=True)
+    barber_id = Column(Integer, nullable=False, index=True)
+    slot_date = Column(String(10), nullable=False)
+    slot_time = Column(String(5), nullable=False)
+    name = Column(String(80))  # who gave it up
 
 
 class Payment(Base):  # money received; credit (udhaar) = billed - received
@@ -244,7 +255,7 @@ class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
-                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)"},
+                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)", "waiting_on": "INTEGER", "walkin_at": "TIMESTAMP"},
     "payments": {"note": "VARCHAR(100)"},
     "services": {"name_en": "VARCHAR(40)"},
     "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
@@ -506,6 +517,7 @@ class WalkIn(BaseModel):
     name: Optional[str] = Field(None, max_length=80)
     mobile: Optional[str] = Field(None, max_length=12)
     service_ids: list[int] = Field(min_length=1, max_length=12)
+    time: Optional[str] = Field(None, max_length=5)  # a free time today; without it the walk-in joins the queue
 
 
 class HoursIn(BaseModel):
@@ -1006,12 +1018,15 @@ def appt_out(db, a, customer=False, barber=False, etas=None):
         eta = (etas or {}).get(a.id)
         if eta:
             d["eta"], d["delay"] = eta.strftime("%H:%M"), max(0, int((eta - st).total_seconds() // 60))
+    if a.status == "booked" and a.waiting_on:
+        run = running_now(db, a.barber_id)
+        d["late"] = bool(run and run.id == a.waiting_on)
     if customer:
         c = db.get(User, a.customer_id)
         d.update(customer=c.name if c else "—", mobile=c.mobile if c else None, customer_id=a.customer_id)
     if barber:
         b = db.get(User, a.barber_id)
-        d["barber"] = b.name if b else "—"
+        d["barber"], d["barber_id"] = b.name if b else "—", a.barber_id
     return d
 
 
@@ -1065,6 +1080,7 @@ def delete_user(db, p):
     db.query(PayClaim).filter((PayClaim.customer_id == p.id) | (PayClaim.barber_id == p.id)).delete(synchronize_session=False)
     db.query(Link).filter((Link.customer_id == p.id) | (Link.barber_id == p.id)).delete(synchronize_session=False)
     db.query(PushSub).filter_by(user_id=p.id).delete(synchronize_session=False)
+    db.query(FreedSlot).filter_by(barber_id=p.id).delete(synchronize_session=False)
     db.query(BarberQR).filter_by(barber_id=p.id).delete(synchronize_session=False)
     db.query(Service).filter_by(barber_id=p.id).delete(synchronize_session=False)
     db.query(User).filter(User.created_by == p.id).update({User.created_by: None}, synchronize_session=False)
@@ -1472,6 +1488,7 @@ def slots(barber_id: Optional[int] = None, date_: Optional[str] = Query(None, al
     busy_until = (now() + timedelta(minutes=current_remaining(db, barber_id))).strftime("%H:%M") if run else "00:00"  # a long-running service blocks slots until it ends
     note = None
     queued = today_queue_plan(db, bar)[0] if d == dates[0] and u.role == "customer" else {}
+    queued.pop(exclude, None)  # a customer's own queue place must not block their new time
     if d == dates[0]:  # the barber may still move bookings within today; customers follow the shop's state
         note = today_blocked(db, bar) if u.role == "customer" or not bar.shop_open else None
     if is_off(bar, date.fromisoformat(d)):
@@ -1509,7 +1526,7 @@ def expire_overdue(db, bar, at):
         return
     freed = db.query(func.max(Appointment.completed_at)).filter(Appointment.barber_id == bar.id, Appointment.started_at.isnot(None)).scalar()
     for a in db.query(Appointment).filter_by(barber_id=bar.id, status="booked", kind="slot", slot_date=at.date().isoformat()).all():
-        since = max(x for x in (slot_dt(a), bar.last_open, freed) if x)
+        since = max(x for x in (slot_dt(a), bar.last_open, freed, a.walkin_at) if x)
         if bar.lunch_start and bar.lunch_end:
             ls, le = (datetime.combine(at.date(), dtime.fromisoformat(t)) for t in (bar.lunch_start, bar.lunch_end))
             if ls <= since < le:
@@ -1529,10 +1546,53 @@ def expire_overdue(db, bar, at):
     db.flush()
 
 
+def running_now(db, bar_id):
+    return db.query(Appointment).filter_by(barber_id=bar_id, status="in_progress").first()
+
+
+def next_in_line(db, bar):  # booked customers waiting for the chair right now: time bookings that are due (or nearly) first, then queue no. 1
+    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
+    today, soon = now().date().isoformat(), minute_now() + site_of(db).get("remind_minutes", 5)
+    due = sorted((a for a in rows if a.kind == "slot" and a.slot_date == today and hhmm(a.slot_time) <= soon), key=lambda a: a.slot_time)
+    return due + sorted((a for a in rows if a.kind == "queue"), key=queue_key)[:1]
+
+
+def overrunning(a):
+    return bool(a and elapsed_sec(a) >= (a.duration_min or SLOT_MIN) * 60)
+
+
+def ask_to_wait(db, bar):  # the service in the chair is taking longer than planned
+    run = running_now(db, bar.id)
+    if not bar.shop_open or not overrunning(run):
+        return
+    for a in next_in_line(db, bar):
+        if a.waiting_on == run.id:
+            continue
+        a.waiting_on = run.id
+        notify(db, a.customer_id, lambda: (L("थोडा जास्त वेळ लागत आहे", "It is taking a little longer"),
+            L(f"{bar.name} यांच्याकडील सध्याच्या सेवेला थोडा जास्त वेळ लागत आहे. कृपया थांबा, खुर्ची मोकळी होताच आम्ही लगेच कळवू. तुमच्या संयमाबद्दल धन्यवाद आणि गैरसोयीबद्दल क्षमस्व.",
+              f"The current service with {bar.name} is taking some more time. You can wait; we will inform you as soon as the slot is free. Thank you for your patience and sorry for the inconvenience.")), "delay")
+
+
+def chair_free(db, bar, run_id):  # tell whoever was asked to wait that they can come now
+    if not bar.shop_open:
+        return
+    db.flush()
+    for i, a in enumerate(next_in_line(db, bar)):
+        if a.waiting_on != run_id:
+            continue
+        a.waiting_on, a.reminded = None, "queue" if a.kind == "queue" else f"{a.slot_date} {a.slot_time}"
+        notify(db, a.customer_id, lambda: (L("खुर्ची मोकळी झाली", "The slot is free now"),
+            L(f"{bar.name} आता मोकळे आहेत. " + ("कृपया लगेच या." if not i else "तुमच्या आधी आरक्षित वेळेचा ग्राहक आहे, त्यानंतर तुमचा नंबर आहे."),
+              f"{bar.name} is free now. " + ("Please come right away." if not i else "A customer with a reserved time is ahead of you; you are after them."))), "reminder")
+
+
 def remind(db, bar, n):
     """Tell customers shortly before their turn: time bookings by their expected time, queue customers by their expected start."""
     if not bar.shop_open:
         return
+    if overrunning(running_now(db, bar.id)):
+        return  # nobody can be told "your turn is near" until the chair is free
     lead = site_of(db).get("remind_minutes", 5)
     free_at = n + timedelta(minutes=current_remaining(db, bar.id))
     plan = today_queue_plan(db, bar)[0]
@@ -1542,6 +1602,8 @@ def remind(db, bar, n):
                 continue
             key, expected = f"{a.slot_date} {a.slot_time}", max(slot_dt(a), free_at)
             left = math.ceil((expected - n).total_seconds() / 60)
+            if a.walkin_at:
+                continue
         else:
             if a.id not in plan:
                 continue
@@ -1600,6 +1662,7 @@ def sweep(force=False):
                         db.flush()
                     else:
                         expire_overdue(db, bar, n)
+                        ask_to_wait(db, bar)
                         remind(db, bar, n)
                 late = []
                 for a in db.query(Appointment).filter(Appointment.barber_id == bar.id, Appointment.status == "booked", Appointment.kind == "slot",
@@ -1762,6 +1825,19 @@ def walk_in(b: WalkIn, u=Depends(need("barber")), db=Depends(get_db)):
     a = Appointment(customer_id=c.id, barber_id=u.id, kind="queue", items=json.dumps(items, ensure_ascii=False),
                     total=sum(s.price for s in sv), duration_min=sum(s.duration_min for s in sv))
     db.add(a)
+    if b.time:
+        today = now().date()
+        times = span(slot_times(u, today), b.time, a.duration_min)
+        if not times or hhmm(b.time) + SLOT_MIN <= minute_now() or any(in_lunch(u, x) for x in times):
+            raise HTTPException(400, L("ही वेळ निवडता येणार नाही", "This time cannot be selected"))
+        a.kind, a.walkin_at = "slot", now()
+        try:
+            db.flush()
+            hold(db, a, today.isoformat(), times)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, L("एवढ्या सेवेसाठी ही वेळ मोकळी नाही. दुसरी वेळ निवडा किंवा रांगेत जोडा", "This time is not free for that long. Pick another or add to the queue"))
     db.commit()
     return {"id": a.id, "name": c.name}
 
@@ -1878,7 +1954,7 @@ def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
     etas, busy = barber_etas(db, u), bool(run_)
     claims = [claim_out(db, c, customer=True) for c in db.query(PayClaim).filter_by(barber_id=u.id, status="pending").order_by(PayClaim.id)]
     unbilled = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.pay_pending == True).order_by(Appointment.id)  # noqa: E712
-    return dict(shop=shop_info(u), available=bool(u.is_available), full=day_full(db, u), unbilled=[appt_out(db, a, customer=True) for a in unbilled], claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
+    return dict(freed=freed_today(db, u), shop=shop_info(u), available=bool(u.is_available), full=day_full(db, u), unbilled=[appt_out(db, a, customer=True) for a in unbilled], claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
                 summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)))
 
 
@@ -1962,8 +2038,19 @@ def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depen
     reason = (b.reason or "").strip()
     if u.role == "barber" and len(reason) < 2:
         raise HTTPException(400, L("रद्द करण्याचे कारण लिहा", "Write a reason for cancelling"))
+    was_running = a.status == "in_progress"
     a.status, a.cancel_reason, a.completed_at = "cancelled", reason or None, now()
     release(db, a)
+    bar = db.get(User, a.barber_id)
+    if a.kind == "slot":
+        freed(db, a, a.slot_date, a.slot_time)
+    if was_running:
+        chair_free(db, bar, a.id)
+    if u.role == "customer":
+        when = lambda: fmt_slot(a.slot_date, a.slot_time) if a.kind == "slot" else L("रांग", "queue")
+        notify(db, a.barber_id, lambda: (L("ग्राहकाने भेट रद्द केली", "A customer cancelled"),
+            L(f"{u.name} यांनी भेट ({when()}) रद्द केली." + (" ही वेळ आता मोकळी आहे." if a.kind == "slot" else " रांग पुढे सरकली आहे."),
+              f"{u.name} cancelled ({when()})." + (" That time is free now." if a.kind == "slot" else " The queue has moved up."))), "cancel")
     if u.role == "barber":
         notify(db, a.customer_id, lambda: (L("तुमची भेट रद्द झाली", "Your booking was cancelled"),
             L(f"{u.name} यांनी तुमची भेट रद्द केली. कारण: {tx(reason)}",
@@ -1971,6 +2058,21 @@ def cancel(aid: int, b: CancelIn = CancelIn(), u=Depends(current_user), db=Depen
     db.commit()
     refresh_delays(db, db.get(User, a.barber_id))
     return {"ok": True}
+
+
+def freed(db, a, day, t):
+    if day == now().date().isoformat():
+        c = db.get(User, a.customer_id)
+        db.add(FreedSlot(barber_id=a.barber_id, slot_date=day, slot_time=t, name=c.name if c else None))
+
+
+def freed_today(db, bar):  # given-up times that are still empty and not yet over
+    if not bar.shop_open:
+        return []
+    today = now().date().isoformat()
+    held = {h.slot_time for h in db.query(SlotHold).filter_by(barber_id=bar.id, slot_date=today)}
+    rows = {f.slot_time: f.name for f in db.query(FreedSlot).filter_by(barber_id=bar.id, slot_date=today).order_by(FreedSlot.id)}
+    return [dict(time=t, name=rows[t]) for t in sorted(rows) if t not in held and hhmm(t) + SLOT_MIN > minute_now() and not in_lunch(bar, t)]
 
 
 def move_booking(db, u, aid, b, early):
@@ -1983,8 +2085,10 @@ def move_booking(db, u, aid, b, early):
     was = (a.slot_date, a.slot_time) if a.kind == "slot" else None
     old = lambda: fmt_slot(*was) if was else L("रांग", "the queue")
     release(db, a)  # the old slot is free the moment the booking moves
+    if was:
+        freed(db, a, *was)
     db.flush()
-    a.kind, a.delay_notified, a.priority = "slot", 0, False
+    a.kind, a.delay_notified, a.priority, a.waiting_on = "slot", 0, False, None
     hold(db, a, d, s)
     reason = (b.reason or "").strip()
     if early:
@@ -2007,6 +2111,41 @@ def move_booking(db, u, aid, b, early):
 @app.post("/api/appointments/{aid}/reschedule")
 def reschedule(aid: int, b: RescheduleIn, u=Depends(need("barber")), db=Depends(get_db)):
     return move_booking(db, u, aid, b, False)
+
+
+@app.post("/api/appointments/{aid}/change-time")  # the customer cannot make it: move, and free the old time at once
+def change_time(aid: int, b: RescheduleIn, u=Depends(need("customer")), db=Depends(get_db)):
+    a = own_booking(db, u, aid)
+    if a.customer_id != u.id or a.status != "booked":
+        raise HTTPException(400, L("सेवा सुरू झाली आहे, आता वेळ बदलता येणार नाही", "The service has started; the time can no longer be changed"))
+    bar = db.get(User, a.barber_id)
+    d, s = check_when(db, b.date, b.time, a.duration_min, bar)
+    today = now().date().isoformat()
+    if d == today and today_blocked(db, bar):
+        raise HTTPException(400, today_blocked(db, bar))
+    was = (a.slot_date, a.slot_time) if a.kind == "slot" else None
+    if was == (d, s[0]):
+        raise HTTPException(400, L("तुमची भेट याच वेळेला आहे", "Your booking is already at this time"))
+    release(db, a)
+    a.kind, a.slot_date, a.slot_time = "slot", None, None  # leave it out of the plan while checking the new time
+    db.flush()
+    if d == today and (meets_queue(today_queue_plan(db, bar)[0], hhmm(s[0]), len(s) * SLOT_MIN) or hhmm(s[0]) < minute_now() + current_remaining(db, bar.id)):
+        raise HTTPException(409, L("या वेळेत आधीच रांगेतील ग्राहक आहेत. कृपया दुसरी वेळ निवडा", "Customers in the queue already take this time. Please pick another"))
+    a.delay_notified, a.priority, a.waiting_on = 0, False, None
+    try:
+        hold(db, a, d, s)
+        if was:
+            freed(db, a, *was)
+        old = lambda: fmt_slot(*was) if was else L("रांग", "the queue")
+        notify(db, bar.id, lambda: (L("ग्राहकाने वेळ बदलली", "A customer changed their time"),
+            L(f"{u.name}: {old()} वरून {fmt_slot(d, s[0])}." + (" जुनी वेळ आता मोकळी आहे." if was else ""),
+              f"{u.name}: {old()} to {fmt_slot(d, s[0])}." + (" The old time is free now." if was else ""))), "reschedule")
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, L("ही वेळ आत्ताच आरक्षित झाली. कृपया दुसरी वेळ निवडा", "This time was just reserved. Please pick another"))
+    refresh_delays(db, bar)
+    return {"ok": True}
 
 
 @app.post("/api/appointments/{aid}/prepone")  # bring a booking forward; its old slot is freed immediately
@@ -2086,6 +2225,8 @@ def complete(aid: int, b: CompleteIn, u=Depends(need("barber")), db=Depends(get_
     if b.paid:
         db.add(Payment(barber_id=u.id, customer_id=a.customer_id, appointment_id=a.id, amount=b.paid, method=b.method))
     due = total - b.paid
+    if not unbilled:
+        chair_free(db, u, a.id)
     notify(db, a.customer_id, lambda: (L("सेवा पूर्ण झाली", "Service completed"),
             L(f"एकूण ₹{total}, भरले ₹{b.paid}" + (f", बाकी (उधार) ₹{due}" if due else "") + (f". लागलेला वेळ {a.taken_min} मिनिटे" if a.taken_min else "") + ". धन्यवाद!",
               f"Total ₹{total}, paid ₹{b.paid}" + (f", due (credit) ₹{due}" if due else "") + (f". Time taken {a.taken_min} min" if a.taken_min else "") + ". Thank you!")), "done")
