@@ -45,15 +45,31 @@ const fmtT = t => (LANG === "en" ? tparts(t).reverse() : tparts(t)).join(" ");
 const fmtD = iso => new Date(iso + "T00:00:00").toLocaleDateString(L("mr-IN", "en-IN"), { weekday: "short", day: "numeric", month: "short" });
 const dayLbl = (x, i) => i === 0 ? L("आज", "Today") : i === 1 ? L("उद्या", "Tomorrow") : fmtD(x);
 
-async function api(p, m = "GET", b) {
-  let r;
-  const done = m === "GET" ? null : working();
-  try { r = await fetch("/api" + p, { method: m, headers: b ? { "Content-Type": "application/json" } : {}, body: b ? JSON.stringify(b) : undefined }); }
-  catch { throw new Error(L("इंटरनेट कनेक्शन तपासा", "Check your internet connection")); }
-  finally { done?.(); }
-  const d = await r.json().catch(() => null);
-  if (r.status === 401 && me) { me = null; stopNotif(); go("/login", true); }
-  if (!r.ok) throw new Error(typeof d?.detail === "string" ? d.detail : L("काहीतरी चुकले, पुन्हा प्रयत्न करा", "Something went wrong, please try again"));
+const cache = new Map();  // last answer for each screen, shown at once while the fresh one loads
+let peek = false;
+function offline(on) {
+  let el = $("#offline");
+  if (!on) return el?.remove();
+  if (el) return;
+  el = document.createElement("div"); el.id = "offline"; el.setAttribute("role", "status");
+  el.textContent = L("इंटरनेट कमजोर आहे, पुन्हा प्रयत्न करत आहोत…", "Weak connection, retrying…");
+  document.body.append(el);
+}
+async function api(p, m = "GET", b, wait) {
+  if (peek && m === "GET") { if (cache.has(p)) return structuredClone(cache.get(p)); throw new Error("not cached"); }
+  const done = working(m !== "GET"), stop = new AbortController(), t = setTimeout(() => stop.abort(), wait || (m === "GET" ? 12000 : 30000));
+  let r, d;
+  try {
+    r = await fetch("/api" + p, { method: m, signal: stop.signal, headers: b ? { "Content-Type": "application/json" } : {}, body: b ? JSON.stringify(b) : undefined });
+    d = await r.json().catch(e => { if (stop.signal.aborted) throw e; return null; });
+  } catch {
+    offline(true);
+    throw new Error(m === "GET" ? L("इंटरनेट कनेक्शन तपासा", "Check your internet connection") : L("उत्तर आले नाही. काम झाले का ते तपासून मगच पुन्हा करा", "No reply. Check whether it was saved before trying again"));
+  } finally { clearTimeout(t); done(); }
+  offline(false);
+  if (r.status === 401 && me) { me = null; cache.clear(); stopNotif(); go("/login", true); }
+  if (!r.ok) throw Object.assign(new Error(typeof d?.detail === "string" ? d.detail : L("काहीतरी चुकले, पुन्हा प्रयत्न करा", "Something went wrong, please try again")), { status: r.status });
+  if (m === "GET") cache.set(p, structuredClone(d));
   return d;
 }
 function toast(m, bad) { const t = document.createElement("div"); t.className = "toast" + (bad ? " bad" : ""); t.textContent = (bad ? "" : "✓ ") + m; document.body.append(t); setTimeout(() => t.classList.add("bye"), 3100); setTimeout(() => t.remove(), 3400); }
@@ -88,11 +104,13 @@ function poll(fn) {
   let running = null, again = false;  // one load at a time, so an older answer can never overwrite a newer one
   const load = () => {
     if (running) { again = true; return running; }
-    return (running = (async () => { do { again = false; await fn(); } while (again && reload === load); })().finally(() => { running = null; }));
+    return (running = (async () => { do { again = false; await fn(); } while (again); })().finally(() => { running = null; }));
   };
-  reload = load;
-  load().catch(e => toast(e.message, true));
-  timer = setInterval(() => { if (!document.hidden) load().catch(() => {}); }, 5000);
+  let last = Date.now();
+  reload = () => { last = Date.now(); return load(); };
+  peek = true;  // first paint from what this screen showed last time, then the fresh data
+  fn().catch(() => {}).finally(() => { peek = false; load().catch(e => toast(e.message, true)); });
+  timer = setInterval(() => { if (!document.hidden && !(isLive() && Date.now() - last < 15000)) reload().catch(() => {}); }, 5000);
 }
 
 /* ---------- routing: real URLs (/login, /barber/history, ...) ---------- */
@@ -139,6 +157,10 @@ function layout(hero, body, navHtml = "") {
   paintBell(); paintInstall();
 }
 function modal(html, id) { const d = document.createElement("dialog"); if (id) d.id = id; d.innerHTML = html; document.body.append(d); d.addEventListener("close", () => { d.removeAttribute("id"); setTimeout(() => d.remove(), reduced ? 0 : 260); }); d.showModal(); return d; }
+async function sheet(load, id) {  // open at once with a placeholder, fill when the data arrives
+  const d = modal(`${SKEL}<div class="row"><button class="ghost" data-act="close">${L("बंद करा", "Close")}</button></div>`, id);
+  try { return [d, await load()]; } catch (e) { d.close(); throw e; }
+}
 function ask(title, fields, ok, fn) {
   const d = modal(`<form><h3>${title}</h3>${fields.map(f => `<label>${f.label}<input name="${f.name}" value="${esc(f.value)}" ${f.attrs}></label>`).join("")}<p class="err"></p><div class="row"><button type="button" class="ghost" data-act="close">${L("रद्द करा", "Cancel")}</button><button class="primary">${ok}</button></div></form>`);
   $("form", d).onsubmit = async e => { e.preventDefault(); try { await fn(Object.fromEntries(new FormData(e.target))); d.close(); } catch (x) { $(".err", d).textContent = x.message; } };
@@ -210,12 +232,18 @@ function pushBanner() {
     : !can && ios ? `<p class="hint">${L("iPhone वर सूचना मिळण्यासाठी आधी हे ॲप होम स्क्रीनवर जोडा (शेअर → Add to Home Screen).", "On iPhone, first add this app to the home screen to get alerts (Share → Add to Home Screen).")}</p>` : "";
 }
 // live updates: the server says "something changed" and the open page reloads its data at once
+const isLive = () => live?.readyState === 1;
 function startLive() {
   if (live || !("EventSource" in window)) return;
   live = new EventSource("/api/events");
   live.onmessage = () => { clearTimeout(liveWait); liveWait = setTimeout(() => { if (!document.hidden) { reload?.().catch(() => {}); pollNotif(); } }, 250); };
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden && me) { refresh(); pollNotif(); } });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { live?.close(); live = null; }
+  else if (me) { if (me.role !== "admin") startLive(); refresh(); pollNotif(); }
+});
+addEventListener("online", () => { offline(false); refresh(); });
+addEventListener("offline", () => offline(true));
 async function pollNotif() {
   if (!me || me.role === "admin") return;
   try {
@@ -224,7 +252,7 @@ async function pollNotif() {
     nSeen = Math.max(nSeen, 0, ...d.items.map(i => i.id)); nData = d; paintBell();
   } catch {}
 }
-function startNotif() { nSeen = -1; pollNotif(); nTimer = setInterval(pollNotif, 5000); enablePush(); startLive(); }
+function startNotif() { nSeen = -1; pollNotif(); let at = Date.now(); nTimer = setInterval(() => { if (document.hidden || (isLive() && Date.now() - at < 15000)) return; at = Date.now(); pollNotif(); }, 5000); enablePush(); startLive(); }
 function stopNotif() { live?.close(); live = null; clearInterval(nTimer); nTimer = null; nData = { unread: 0, items: [] }; rung = 0; }
 function notesHtml() {
   const perm = "Notification" in window && Notification.permission === "default";
@@ -434,10 +462,10 @@ function offDialog() {
   };
 }
 async function walkInDialog(at) {
-  const [list, sv, day] = await Promise.all([api("/barber/customers"), api("/barber/services"), api("/slots")]);
+  const [d, [list, sv, day]] = await sheet(() => Promise.all([api("/barber/customers"), api("/barber/services"), api("/slots")]));
   const times = [...new Set([at, ...day.slots.filter(x => x.free).map(x => x.time)].filter(Boolean))].sort();
   const on = sv.filter(x => x.is_active && x.price);
-  const d = modal(`<form><h3>${L("थेट आलेला ग्राहक", "Walk-in customer")}</h3>
+  d.innerHTML = (`<form><h3>${L("थेट आलेला ग्राहक", "Walk-in customer")}</h3>
   <label>${L("आधीचा ग्राहक (ऐच्छिक)", "Existing customer (optional)")}<select name="customer_id"><option value="">${L("— नवीन ग्राहक —", "— New customer —")}</option>${list.filter(c => c.is_active).map(c => `<option value="${c.id}">${esc(c.name)}${c.mobile ? " · " + esc(c.mobile) : ""}</option>`).join("")}</select></label>
   <div id="wnew"><label>${L("नाव", "Name")}<input name="name" minlength="2" maxlength="80" required></label><label>${L("मोबाईल नंबर (ऐच्छिक)", "Mobile number (optional)")}<input name="mobile" type="tel" inputmode="numeric" maxlength="10" pattern="[6-9][0-9]{9}"></label></div>
   <label>${L("कधी", "When")}<select name="time"><option value="">${L("रांगेत (पुढील मोकळ्या वेळी)", "In the queue (next free moment)")}</option>${times.map(t => `<option value="${t}" ${t === at ? "selected" : ""}>${L("आज", "Today")} ${fmtT(t)}</option>`).join("")}</select></label>
@@ -571,8 +599,8 @@ function paintResch() {
 }
 const hline = a => `<div class="hl"><div><b>${esc(a.items.join(", ") || "—")}</b><small>${esc(a.when)}${a.reason ? L(" — कारण: ", " — Reason: ") + esc(a.reason) : ""}${a.taken ? L(" — लागला ", " — took ") + mins(a.taken) : ""}</small></div><div class="r"><b>${rs(a.total)}</b>${statusChip(a)}</div></div>`;
 async function custHist(id) {
-  const h = await api(`/barber/customers/${id}/history`);
-  modal(`<h3>${esc(h.name)}</h3><div class="sum"><div><small>${L("उधार बाकी", "Credit due")}</small><b class="${h.balance > 0 ? "red" : ""}">${rs(h.balance)}</b></div><div><small>${L("एकूण भेटी", "Total visits")}</small><b>${h.rows.filter(r => r.status === "completed").length}</b></div></div>
+  const [d, h] = await sheet(() => api(`/barber/customers/${id}/history`));
+  d.innerHTML = (`<h3>${esc(h.name)}</h3><div class="sum"><div><small>${L("उधार बाकी", "Credit due")}</small><b class="${h.balance > 0 ? "red" : ""}">${rs(h.balance)}</b></div><div><small>${L("एकूण भेटी", "Total visits")}</small><b>${h.rows.filter(r => r.status === "completed").length}</b></div></div>
   ${h.balance > 0 ? `<button class="go wide" data-act="pay" data-id="${id}" data-bal="${h.balance}" data-name="${esc(h.name)}">${L("रक्कम जमा करा", "Collect money")}</button>` : ""}
   <h2 class="sec2">${L("भेटी", "Visits")}</h2>${h.rows.map(hline).join("") || EMPTY(L("अजून भेटी नाहीत.", "No visits yet."))}
   <h2 class="sec2">${L("जमा / उधार नोंदी", "Payments / credit entries")}</h2>${h.payments.map(p => p.kind === "debit" ? `<div class="ln"><span>${esc(p.when)}${L(", उधार नोंद", ", credit entry")}${p.note ? " — " + esc(p.note) : ""}</span><b class="red">+${rs(p.amount)}</b></div>` : `<div class="ln"><span>${esc(p.when)}, ${p.method === "upi" ? "UPI" : L("रोख", "Cash")}${p.settlement ? L(" (उधार वसुली)", " (credit collected)") : ""}</span><b>${rs(p.amount)}</b></div>`).join("") || EMPTY(L("अजून काही नाही.", "Nothing yet."))}
@@ -634,8 +662,8 @@ async function uploadQR(f) {
 const UPI_APPS = [["phonepe://pay", "PhonePe"], ["tez://upi/pay", "Google Pay"], ["paytmmp://pay", "Paytm"]];
 const upiUrl = (scheme, i, amt) => `${scheme}?pa=${encodeURIComponent(i.upi_id)}&pn=${encodeURIComponent(i.upi_name || i.name || "Raj Faded Studio")}&am=${(+amt || 0).toFixed(2)}&cu=INR&tn=${encodeURIComponent("Raj Faded Studio")}`;
 async function custPay(bid, name, due) {
-  const i = await api(`/barbers/${bid}/pay-info`), phone = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
-  const d = modal(`<h3>${L("पैसे भरा —", "Pay —")} ${esc(name)}</h3><p class="sub">${L("बाकी रक्कम:", "Amount due:")} <b>${rs(due)}</b></p>
+  const [d, i] = await sheet(() => api(`/barbers/${bid}/pay-info`)), phone = /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+  d.innerHTML = (`<h3>${L("पैसे भरा —", "Pay —")} ${esc(name)}</h3><p class="sub">${L("बाकी रक्कम:", "Amount due:")} <b>${rs(due)}</b></p>
   <label>${L("किती रक्कम भरणार (₹)", "Amount to pay (₹)")}<input id="pamt" type="number" inputmode="numeric" min="1" max="${due}" value="${due}"></label>
   <div id="upilinks" class="upigrid"></div>
   ${i.has_qr ? `<p class="hint" style="text-align:center">${L("किंवा दुसऱ्या फोनवरून हा QR स्कॅन करा", "Or scan this QR from another phone")}</p><img class="qrbig" src="/api/barbers/${bid}/qr?v=${i.updated}" alt="${L("पेमेंट QR", "Payment QR")}">` : ""}
@@ -709,10 +737,11 @@ const bcard = (x, has) => `<article data-k="b${x.id}" data-v="${x.is_available}|
   ${offText(x) ? `<p class="hint">${offText(x)}</p>` : ""}${x.today_note ? `<p class="hint">${esc(x.today_note)}${L(". पुढच्या दिवसाची वेळ आरक्षित करता येईल.", ". You can reserve a time on a later day.")}</p>` : ""}<div class="row"><button class="gold" data-act="book" data-id="${x.id}" data-name="${esc(x.name)}" ${!has && x.services ? "" : "disabled"}>${L("सेवा निवडा व बुक करा", "Choose services & book")}</button></div>${x.services ? "" : `<p class="hint">${L("या न्हाव्याने अजून सेवा ठरवलेल्या नाहीत.", "This barber has not set up services yet.")}</p>`}</article>`;
 
 async function openBook(d) {
-  const list = await api(`/barbers/${d.id}/services`);
+  const [dlg, list] = await sheet(() => api(`/barbers/${d.id}/services`), "bk");
+  if (!dlg.open) return;
   const canQueue = !!shops.find(x => x.id === +d.id)?.is_available;
   bk = { id: +d.id, name: d.name, list, sel: new Set(), canQueue, mode: canQueue ? "queue" : "slot", date: null, time: null, dates: [], slots: null };
-  modal("", "bk"); paintBook();
+  dlg.innerHTML = ""; paintBook();
 }
 const bkTot = () => { const s = bk.list.filter(x => bk.sel.has(x.id)); return { n: s.length, price: s.reduce((a, x) => a + x.price, 0), dur: s.reduce((a, x) => a + x.duration_min, 0) }; };
 function paintBook() {
@@ -759,7 +788,7 @@ const acts = {
   nDel: d => run(async () => { await api(`/notifications/${d.id}`, "DELETE"); await nRefresh(); }),
   nClear: () => { if (confirm(L("सर्व सूचना साफ करायच्या का?", "Clear all notifications?"))) run(async () => { await api("/notifications", "DELETE"); await nRefresh(); }); },
   qrPick: () => $("#qrfile")?.click(),
-  joinqr: () => run(async () => { const q = await getJoinQR(); modal(`<h3>${L("ग्राहक नोंदणी QR", "Customer registration QR")}</h3>${joinHtml(q)}<div class="row"><button class="ghost" data-act="close">${L("बंद करा", "Close")}</button></div>`); }),
+  joinqr: () => run(async () => { const [d, q] = await sheet(getJoinQR); d.innerHTML = (`<h3>${L("ग्राहक नोंदणी QR", "Customer registration QR")}</h3>${joinHtml(q)}<div class="row"><button class="ghost" data-act="close">${L("बंद करा", "Close")}</button></div>`); }),
   shopOpen: () => run(() => shopCall("open", L("दुकान उघडले", "Shop opened"))),
   shopClose: () => { if (confirm(L("दुकान बंद करायचे का? सुरू असलेली सेवा पूर्ण नोंदवली जाईल.", "Close the shop? The service in progress will be marked complete."))) run(() => shopCall("close", L("दुकान बंद केले", "Shop closed"))); },
   shopOff: () => { if (confirm(L("आज सुट्टी नोंदवायची का? आजच्या बुकिंग असलेल्या ग्राहकांना कळवले जाईल.", "Mark today as a holiday? Customers booked today will be told."))) run(() => shopCall("close", L("आज सुट्टी नोंदवली", "Holiday recorded"))); },
@@ -782,7 +811,7 @@ const acts = {
   creject: (d, b) => { if (confirm(L("हे पेमेंट मिळाले नाही असे नोंदवायचे का?", "Record that this payment was not received?"))) run(async () => { await api(`/barber/claims/${d.id}/reject`, "POST", {}); await leave(b); toast(L("ग्राहकाला कळवले", "Customer told")); refresh(); }); },
   eye: (d, b) => { const i = b.parentElement.querySelector("input"), show = i.type === "password"; i.type = show ? "text" : "password"; b.innerHTML = show ? ico.eyeoff : ico.eye; b.setAttribute("aria-label", show ? L("पासवर्ड लपवा", "Hide password") : L("पासवर्ड दाखवा", "Show password")); i.focus(); i.setSelectionRange(i.value.length, i.value.length); },
   install: async () => { if (!deferredInstall) return; deferredInstall.prompt(); await deferredInstall.userChoice.catch(() => {}); deferredInstall = null; paintInstall(); },
-  logout: () => run(async () => { await disablePush(); await api("/logout", "POST"); me = null; stopNotif(); go("/login", true); }),
+  logout: () => run(async () => { await disablePush(); await api("/logout", "POST"); cache.clear(); me = null; stopNotif(); go("/login", true); }),
   close: () => $$("dialog[open]").pop()?.close(),
   copy: d => navigator.clipboard?.writeText(d.v).then(() => toast(L("कोड कॉपी झाला", "Copied"))),
   bell: bellDialog,
@@ -796,7 +825,7 @@ const acts = {
   pToggle: d => run(async () => { await api(`${d.base}/${d.id}`, "PATCH", { is_active: d.on === "1" }); refresh(); }),
   pCode: d => { if (d.reg === "1" && !confirm(L("पासवर्ड रीसेट करायचा? जुना पासवर्ड बंद होईल आणि नवीन नोंदणी कोड मिळेल.", "Reset the password? The old one stops working and you get a new registration code."))) return; run(async () => { await api(`${d.base}/${d.id}/code`, "POST"); refresh(); }); },
   pDel: (d, b) => { if (confirm(L("हे कायमचे हटवायचे का? त्यांच्या सर्व भेटी व हिशोबही हटतील.", "Delete permanently? All their visits and accounts are deleted too."))) run(async () => { await api(`${d.base}/${d.id}`, "DELETE"); await leave(b); refresh(); }); },
-  avail: () => run(async () => { const r = await api("/barber/availability", "PATCH", { is_available: !me.is_available }); me.is_available = r.is_available; paintAvail(); }),
+  avail: () => run(async () => { const was = me.is_available; me.is_available = !was; paintAvail(); try { me.is_available = (await api("/barber/availability", "PATCH", { is_available: !was })).is_available; } catch (e) { me.is_available = was; throw e; } finally { paintAvail(); } }),
   start: d => run(async () => { await api(`/appointments/${d.id}/start`, "POST", {}); toast(L("भेट स्वीकारली, वेळ मोजला जात आहे", "Visit accepted; timing started")); refresh(); }),
   done: d => billDialog(byId[d.id]),
   pmode: d => { pmode = d.m; const dl = $("dialog[open]"); if (!dl) return; const i = $("#paid", dl); if (d.m === "part" && i && +i.value === dl._a.total) { i.value = ""; setTimeout(() => i.focus(), 50); } dl._upd(); },
@@ -808,8 +837,8 @@ const acts = {
   reason: d => { const i = $("dialog[open] #why"); if (i) { i.value = d.v; i.focus(); } },
   method: d => { method = d.m; const s = $("dialog[open] #mseg"); if (s) s.innerHTML = mseg(); },
   cancel: (d, b) => { if (confirm(L("ही भेट रद्द करायची का?", "Cancel this booking?"))) run(async () => { await api(`/appointments/${d.id}/cancel`, "POST", {}); await leave(b); refresh(); }); },
-  myresch: d => run(async () => { rsch = { a: byId[d.id], mine: true }; modal("", "rs"); await loadResch(); }),
-  resch: d => run(async () => { rsch = { a: byId[d.id] }; modal("", "rs"); await loadResch(); }),
+  myresch: d => run(async () => { rsch = { a: byId[d.id], mine: true }; modal(SKEL, "rs"); await loadResch(); }),
+  resch: d => run(async () => { rsch = { a: byId[d.id] }; modal(SKEL, "rs"); await loadResch(); }),
   rdate: d => run(() => loadResch(d.date)),
   rpick: d => { rsch.time = d.time; paintResch(); },
   rgo: () => run(async () => { try { await api(`/appointments/${rsch.a.id}/${rsch.mine ? "change-time" : "reschedule"}`, "POST", { date: rsch.date, time: rsch.time, reason: $("#rwhy").value }); $("#rs").close(); toast(rsch.mine ? L("वेळ बदलली, न्हाव्याला कळवले", "Time changed; your barber has been told") : L("वेळ बदलली, ग्राहकाला सूचना गेली", "Time changed; customer notified")); refresh(); } catch (e) { toast(e.message, true); await loadResch(rsch.date); } }),
@@ -818,7 +847,7 @@ const acts = {
   range: d => { hrange = d.r; refresh(); },
   svAdd: () => ask(L("नवीन सेवा", "New service"), [F.sname(""), F.sen(""), F.price(""), F.dur(30)], L("जोडा", "Add"), async v => { await api("/barber/services", "POST", { name: v.name, name_en: v.name_en, price: +v.price, duration_min: +v.duration_min }); refresh(); }),
   svEdit: d => { const s = svcs.find(x => x.id == d.id); ask(L("सेवा बदला", "Edit service"), [F.sname(s.name_mr), F.sen(s.name_en), F.price(s.price || ""), F.dur(s.duration_min)], L("जतन करा", "Save"), async v => { await api(`/barber/services/${d.id}`, "PATCH", { name: v.name, name_en: v.name_en, price: +v.price, duration_min: +v.duration_min }); refresh(); }); },
-  svToggle: d => run(async () => { await api(`/barber/services/${d.id}`, "PATCH", { is_active: d.on === "1" }); refresh(); }),
+  svToggle: (d, b) => run(async () => { b.setAttribute("aria-checked", d.on === "1"); b.closest(".card").classList.toggle("dim", d.on !== "1"); try { await api(`/barber/services/${d.id}`, "PATCH", { is_active: d.on === "1" }); } finally { refresh(); } }),
   svDel: d => { if (confirm(L("ही सेवा हटवायची का?", "Delete this service?"))) run(async () => { await api(`/barber/services/${d.id}`, "DELETE"); refresh(); }); },
   book: d => run(() => openBook(d)),
   svc: d => { const id = +d.id; bk.sel.has(id) ? bk.sel.delete(id) : bk.sel.add(id); bk.time = null; bk.mode === "slot" ? run(() => loadBkSlots(bk.date)) : paintBook(); },
@@ -838,4 +867,13 @@ document.addEventListener("click", e => {
 });
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js");
-(async () => { try { me = await api("/me"); } catch {} route(); })();
+(async () => {
+  for (let n = 0; ; n++) {
+    try { me = await api("/me", "GET", null, 30000); break; }
+    catch (e) {
+      if (e.status === 401 || (n > 0 && location.pathname === "/") || !$("#boot")) break;
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  }
+  route();
+})();

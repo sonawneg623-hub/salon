@@ -19,7 +19,7 @@ svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke
 .aurora i{display:none}
 
 /* header */
-header.hdr{position:sticky;top:0;z-index:20;background:rgba(5,5,5,.86);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);padding-top:env(safe-area-inset-top);border-bottom:1px solid rgba(227,191,104,.14)}
+header.hdr{position:sticky;top:0;z-index:20;background:#050505;padding-top:env(safe-area-inset-top);border-bottom:1px solid rgba(227,191,104,.14)}
 .pole{height:2px;background:linear-gradient(90deg,transparent,var(--gold-lo),var(--gold-hi),var(--gold-lo),transparent);background-size:200% 100%;animation:glint 6s linear infinite}
 @keyframes glint{to{background-position:-200% 0}}
 .bar{display:flex;justify-content:space-between;align-items:center;padding-top:9px;padding-bottom:9px}
@@ -129,7 +129,7 @@ button:disabled{opacity:.36;cursor:not-allowed}
 .sw.dark[aria-checked=true]{background:var(--goldg);border-color:transparent}
 
 /* floating bottom navigation */
-.nav{position:fixed;left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom));max-width:480px;margin:0 auto;z-index:30;display:flex;gap:2px;padding:7px 6px;border-radius:26px;border:1px solid transparent;background:linear-gradient(rgba(10,10,10,.9),rgba(10,10,10,.9)) padding-box,var(--edge) border-box;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:0 24px 44px -18px #000}
+.nav{position:fixed;left:12px;right:12px;bottom:calc(10px + env(safe-area-inset-bottom));max-width:480px;margin:0 auto;z-index:30;display:flex;gap:2px;padding:7px 6px;border-radius:26px;border:1px solid transparent;background:linear-gradient(#0A0A0A,#0A0A0A) padding-box,var(--edge) border-box;box-shadow:0 24px 44px -18px #000}
 .nav a{flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;padding:4px 0 3px;color:var(--muted);font-size:.72rem;text-decoration:none}
 .nav .ic{display:grid;place-items:center;width:42px;height:32px;border-radius:14px;transition:background .25s,transform .25s var(--ease),box-shadow .25s}
 .nav svg{width:22px;height:22px}
@@ -171,7 +171,7 @@ input:focus{outline:0;border-color:var(--gold);box-shadow:0 0 0 4px rgba(227,191
 dialog{width:min(92vw,440px);max-height:92vh;overflow:auto;border:1px solid transparent;border-radius:28px;padding:22px;color:var(--ink);background:linear-gradient(180deg,#181612,#0A0A0A) padding-box,var(--edge) border-box;box-shadow:0 30px 60px -20px #000,0 0 60px -30px rgba(227,191,104,.5)}
 dialog[open]{animation:pop .32s var(--ease)}
 @keyframes pop{from{opacity:0;transform:translateY(18px) scale(.96)}}
-dialog::backdrop{background:rgba(0,0,0,.78);backdrop-filter:blur(5px);animation:fade .25s ease}
+dialog::backdrop{background:rgba(0,0,0,.82);animation:fade .25s ease}
 dialog h3{font-family:var(--serif);font-weight:400;font-size:1.35rem;color:var(--gold-hi)}
 @media(max-width:600px){dialog{width:100%;max-width:100%;margin:auto 0 0;border-radius:30px 30px 0 0;border-bottom:0;padding-bottom:calc(22px + env(safe-area-inset-bottom))}dialog[open]{animation:sheet .4s var(--ease)}}
 .dates{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px}
@@ -363,9 +363,10 @@ html[data-dir] main{view-transition-name:page}
 html[data-dir] .hdr{view-transition-name:hdr}
 html[data-dir] .nav{view-transition-name:tabs}
 html[data-dir] .nav a.on .ic{view-transition-name:pill}
-::view-transition-old(page){animation:.18s ease both vt-out}
-::view-transition-new(page){animation:.34s var(--ease) both vt-in}
-::view-transition-group(pill){animation-duration:.36s;animation-timing-function:var(--ease)}
+::view-transition{pointer-events:none}
+::view-transition-old(page){animation:.1s ease both vt-out}
+::view-transition-new(page){animation:.22s var(--ease) both vt-in}
+::view-transition-group(pill){animation-duration:.22s;animation-timing-function:var(--ease)}
 html[data-dir=back]::view-transition-new(page){animation-name:vt-in-back}
 @keyframes vt-out{to{opacity:0}}
 @keyframes vt-in{from{opacity:0;transform:translateX(36px)}}
@@ -376,3 +377,10 @@ html[data-dir=back]::view-transition-new(page){animation-name:vt-in-back}
 .card.freed{display:flex;align-items:center;justify-content:space-between;gap:12px;border-style:dashed;border-color:var(--gold)}
 .card.freed h3{margin:0}
 .mine .k.late{margin:8px 0;padding:8px 10px;border-radius:12px;background:rgba(22,17,10,.14);color:var(--black);font-weight:600}
+
+/* responsiveness */
+a,button,label,input,select{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+#boot{min-height:80vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;text-align:center;color:var(--muted)}
+#boot i{width:30px;height:30px;border-radius:50%;border:3px solid var(--gold);border-right-color:transparent;animation:rot .8s linear infinite}
+#boot p{animation:fade .5s ease 2s both}
+#offline{position:fixed;left:50%;top:calc(8px + env(safe-area-inset-top));transform:translateX(-50%);z-index:150;width:max-content;max-width:92vw;padding:8px 16px;border-radius:99px;background:#2a1f07;border:1px solid var(--gold);color:var(--gold-hi);font-size:.85rem;pointer-events:none}

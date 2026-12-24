@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import bcrypt, jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AfterValidator, BaseModel, Field
@@ -91,7 +92,7 @@ if URL.startswith("postgres://"):
 elif URL.startswith("postgresql://"):
     URL = "postgresql+psycopg2://" + URL[len("postgresql://"):]
 sqlite = URL.startswith("sqlite")
-engine = create_engine(URL, pool_pre_ping=True, **({"connect_args": {"check_same_thread": False}} if sqlite else {"pool_size": 3, "max_overflow": 2}))
+engine = create_engine(URL, pool_pre_ping=True, **({"connect_args": {"check_same_thread": False}} if sqlite else {"pool_size": 5, "max_overflow": 10, "pool_timeout": 10, "pool_recycle": 300}))
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 Base = declarative_base()
 
@@ -307,8 +308,20 @@ PUSHER = ThreadPoolExecutor(max_workers=2)
 PUSH_HOSTS = ("fcm.googleapis.com", "android.googleapis.com", ".push.services.mozilla.com", ".push.apple.com", ".notify.windows.com")
 
 
+def memo(db, key, make):  # the same question is asked for every card on a screen: ask the database once
+    box = db.info.setdefault("memo", {})
+    if key not in box:
+        box[key] = make()
+    return box[key]
+
+
+def booked_rows(db, bar_id):
+    return memo(db, ("booked", bar_id), lambda: db.query(Appointment).filter_by(barber_id=bar_id, status="booked").all())
+
+
 @event.listens_for(Session, "after_flush")
 def _collect(session, ctx):
+    session.info.pop("memo", None)
     if session.new or session.dirty or session.deleted:
         session.info["changed"] = True
     for n in session.new:
@@ -319,6 +332,7 @@ def _collect(session, ctx):
 @event.listens_for(Session, "after_commit")
 def _publish(session):
     global REV
+    session.info.pop("memo", None)
     if session.info.pop("changed", False):
         REV += 1
     notes = session.info.pop("push", None)
@@ -328,6 +342,7 @@ def _publish(session):
 
 @event.listens_for(Session, "after_rollback")
 def _discard(session):
+    session.info.pop("memo", None)
     session.info.pop("changed", None)
     session.info.pop("push", None)
 
@@ -352,7 +367,8 @@ def send_push(notes):
     try:
         from pywebpush import WebPushException, webpush
         subject = os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "mailto:admin@example.com"
-        with SessionLocal() as db:
+        jobs, dead = [], []
+        with SessionLocal() as db:  # read first and hand the connection back: sending can take seconds
             private = vapid_keys(db)["private"]
             for nid, uid, title, body, title_en, body_en in notes:
                 user = db.get(User, uid)
@@ -361,15 +377,19 @@ def send_push(notes):
                         continue
                     en = sub.lang == "en"
                     data = json.dumps(dict(title=(title_en if en else None) or title, body=(body_en if en else None) or body, tag=f"n{nid}"), ensure_ascii=False)
-                    try:
-                        webpush(dict(endpoint=sub.endpoint, keys=dict(p256dh=sub.p256dh, auth=sub.auth)), data,
-                                vapid_private_key=private, vapid_claims={"sub": subject}, ttl=3600, timeout=10, headers={"Urgency": "high"})
-                    except WebPushException as e:
-                        if e.response is not None and e.response.status_code in (404, 410):  # the phone unsubscribed
-                            db.delete(sub)
-                    except Exception as e:
-                        print("push failed:", type(e).__name__)
-            db.commit()
+                    jobs.append((sub.id, dict(endpoint=sub.endpoint, keys=dict(p256dh=sub.p256dh, auth=sub.auth)), data))
+        for sid, target, data in jobs:
+            try:
+                webpush(target, data, vapid_private_key=private, vapid_claims={"sub": subject}, ttl=3600, timeout=8, headers={"Urgency": "high"})
+            except WebPushException as e:
+                if e.response is not None and e.response.status_code in (404, 410):  # the phone unsubscribed
+                    dead.append(sid)
+            except Exception as e:
+                print("push failed:", type(e).__name__)
+        if dead:
+            with SessionLocal() as db:
+                db.query(PushSub).filter(PushSub.id.in_(dead)).delete(synchronize_session=False)
+                db.commit()
     except Exception as e:  # a notification problem must never break the app
         print("push failed:", type(e).__name__, e)
 
@@ -691,6 +711,7 @@ def auto_sweep(request: Request):  # also run on requests, so a server that was 
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None, dependencies=[Depends(auto_sweep)])
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
 @app.exception_handler(RequestValidationError)
@@ -709,7 +730,8 @@ async def no_stale(request: Request, call_next):
     LANG.set("en" if request.cookies.get("lang") == "en" else "mr")
     r = await call_next(request)
     if not request.url.path.startswith("/api"):
-        r.headers["Cache-Control"] = "no-cache"  # always revalidate pages/styles so updates show immediately
+        # a file asked for with ?v= never changes; pages are revalidated so updates show immediately
+        r.headers["Cache-Control"] = "public, max-age=31536000, immutable" if request.url.path.startswith("/static/") and "v" in request.query_params else "no-cache"
     return r
 
 
@@ -851,12 +873,19 @@ def balance(db, barber_id, customer_id):
     return int(billed or 0) - int(paid or 0)
 
 
+def balances(db, barber_id):
+    billed = dict(db.query(Appointment.customer_id, func.sum(Appointment.total)).filter(Appointment.barber_id == barber_id, Appointment.status == "completed",
+                  Appointment.pay_pending.isnot(True)).group_by(Appointment.customer_id).all())
+    paid = dict(db.query(Payment.customer_id, func.sum(Payment.amount)).filter(Payment.barber_id == barber_id).group_by(Payment.customer_id).all())
+    return lambda cid: int(billed.get(cid) or 0) - int(paid.get(cid) or 0)
+
+
 def elapsed_sec(a):
     return max(0, int((now() - a.started_at).total_seconds())) if a.started_at else 0
 
 
 def current_remaining(db, barber_id):  # minutes left on the service that is running right now
-    r = db.query(Appointment).filter_by(barber_id=barber_id, status="in_progress").first()
+    r = running_now(db, barber_id)
     return max(0, (r.duration_min or 0) - elapsed_sec(r) // 60) if r else 0
 
 
@@ -950,11 +979,16 @@ def queue_key(a):  # customers the shop could not serve go first, then by bookin
 
 
 def today_queue_plan(db, bar, extra=None):
+    plan, after = memo(db, ("plan", bar.id, extra, now()), lambda: _queue_plan(db, bar, extra))
+    return dict(plan), after
+
+
+def _queue_plan(db, bar, extra):
     """When each queue customer can really be served today, fitted around reserved times and lunch.
     Returns ({appointment id: (start, end)}, start for a new queue entry of `extra` minutes), in minutes of the day."""
     cur = minute_now()
     cursor = (cur if bar.shop_open else max(cur, hhmm(hours(bar)[0]))) + current_remaining(db, bar.id)
-    rows = db.query(Appointment).filter_by(barber_id=bar.id, status="booked").all()
+    rows = booked_rows(db, bar.id)
     reserved = []
     if bar.lunch_start and bar.lunch_end:
         reserved.append((hhmm(bar.lunch_start), hhmm(bar.lunch_end)))
@@ -986,21 +1020,19 @@ def meets_queue(plan, start, length):  # would a reserved time collide with a cu
 
 
 def queue_info(db, a):  # position in the queue and expected wait
-    ahead = [x for x in db.query(Appointment).filter(Appointment.barber_id == a.barber_id, Appointment.kind == "queue", Appointment.status == "booked")
-             if queue_key(x) < queue_key(a)]
+    ahead = [x for x in booked_rows(db, a.barber_id) if x.kind == "queue" and queue_key(x) < queue_key(a)]
     plan, _ = today_queue_plan(db, db.get(User, a.barber_id))
     return len(ahead) + 1, max(0, plan[a.id][0] - minute_now()) if a.id in plan else 0
 
 
 def people_ahead(db, a):  # everyone who will be served before this queue customer
     bar = db.get(User, a.barber_id)
-    queue = sum(1 for x in db.query(Appointment).filter_by(barber_id=bar.id, kind="queue", status="booked") if queue_key(x) < queue_key(a))
-    serving = db.query(Appointment).filter_by(barber_id=bar.id, status="in_progress").count()
+    queue = sum(1 for x in booked_rows(db, bar.id) if x.kind == "queue" and queue_key(x) < queue_key(a))
+    serving = 1 if running_now(db, bar.id) else 0
     plan = today_queue_plan(db, bar)[0]
     reserved = 0
     if a.id in plan:
-        reserved = sum(1 for x in db.query(Appointment).filter_by(barber_id=bar.id, kind="slot", status="booked", slot_date=now().date().isoformat())
-                       if hhmm(x.slot_time) < plan[a.id][0])
+        reserved = sum(1 for x in booked_rows(db, bar.id) if x.kind == "slot" and x.slot_date == now().date().isoformat() and hhmm(x.slot_time) < plan[a.id][0])
     return dict(ahead=queue + serving + reserved, ahead_queue=queue, serving=serving, ahead_reserved=reserved)
 
 
@@ -1154,8 +1186,10 @@ def admin_reset(b: ResetIn, who=Depends(need("admin")), db=Depends(get_db)):
 @app.get("/api/barber/customers")
 def list_customers(who=Depends(need("barber")), db=Depends(get_db)):
     ids = db.query(Link.customer_id).filter(Link.barber_id == who.id)
-    return [dict(person(p), balance=balance(db, who.id, p.id), visits=db.query(Appointment).filter_by(barber_id=who.id, customer_id=p.id, status="completed").count(),
-                 shared=db.query(Link).filter_by(customer_id=p.id).count() > 1)
+    bal = balances(db, who.id)
+    visits = dict(db.query(Appointment.customer_id, func.count(Appointment.id)).filter_by(barber_id=who.id, status="completed").group_by(Appointment.customer_id).all())
+    shared = {c for (c,) in db.query(Link.customer_id).filter(Link.barber_id != who.id)}
+    return [dict(person(p), balance=bal(p.id), visits=visits.get(p.id, 0), shared=p.id in shared)
             for p in db.query(User).filter(User.role == "customer", User.id.in_(ids)).order_by(User.name)]
 
 
@@ -1331,9 +1365,12 @@ def push_unsubscribe(b: PushOff, u=Depends(current_user), db=Depends(get_db)):
 
 
 @app.get("/api/events")  # server-sent events: a tiny "something changed" signal, no data in it
-def events(request: Request):
-    with SessionLocal() as db:
-        current_user(request, db)
+async def events(request: Request):
+    def check():
+        with SessionLocal() as db:
+            current_user(request, db)
+
+    await asyncio.to_thread(check)  # never touch the database on the event loop: it would pause every request
 
     async def stream():
         seen, started, beat = REV, time.monotonic(), time.monotonic()
@@ -1550,7 +1587,7 @@ def expire_overdue(db, bar, at):
 
 
 def running_now(db, bar_id):
-    return db.query(Appointment).filter_by(barber_id=bar_id, status="in_progress").first()
+    return memo(db, ("run", bar_id), lambda: db.query(Appointment).filter_by(barber_id=bar_id, status="in_progress").first())
 
 
 def next_in_line(db, bar):  # booked customers waiting for the chair right now: time bookings that are due (or nearly) first, then queue no. 1
@@ -1653,7 +1690,9 @@ def sweep(force=False):
     global _swept
     if not force and time.monotonic() - _swept < 5:
         return
-    with _sweep_lock:
+    if not _sweep_lock.acquire(blocking=force):
+        return  # someone else is already doing it; this request need not wait
+    try:
         _swept = time.monotonic()
         with SessionLocal() as db:
             n = now()
@@ -1675,6 +1714,8 @@ def sweep(force=False):
                 if not bar.shop_open:
                     mark_missed(db, bar, late)
             db.commit()
+    finally:
+        _sweep_lock.release()
 
 
 def place(db, bar, a, day, from_min):
@@ -2034,10 +2075,11 @@ def settle(cid: int, b: PayIn, u=Depends(need("barber")), db=Depends(get_db)):
 @app.get("/api/barber/udhari")
 def udhari(u=Depends(need("barber")), db=Depends(get_db)):
     ids = db.query(Link.customer_id).filter(Link.barber_id == u.id)
-    rows = []
+    rows, bal = [], balances(db, u.id)
+    lasts = dict(db.query(Appointment.customer_id, func.max(Appointment.completed_at)).filter_by(barber_id=u.id, status="completed").group_by(Appointment.customer_id).all())
     for c in db.query(User).filter(User.role == "customer", User.id.in_(ids)):
-        last = db.query(func.max(Appointment.completed_at)).filter_by(barber_id=u.id, customer_id=c.id, status="completed").scalar()
-        rows.append(dict(id=c.id, name=c.name, mobile=c.mobile, balance=balance(db, u.id, c.id), last=fmt_dt(last) if last else None))
+        last = lasts.get(c.id)
+        rows.append(dict(id=c.id, name=c.name, mobile=c.mobile, balance=bal(c.id), last=fmt_dt(last) if last else None))
     rows.sort(key=lambda r: (-r["balance"], r["name"]))
     return dict(total=sum(max(0, r["balance"]) for r in rows), count=sum(1 for r in rows if r["balance"] > 0), customers=rows)
 

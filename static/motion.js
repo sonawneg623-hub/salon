@@ -61,13 +61,13 @@ function patch(el, html, top = false) {
 }
 
 // a thin bar at the top, and a spinner on the tapped button, while a change is being saved
-let tapped = null, tappedAt = 0, saving = 0;
-document.addEventListener("click", e => { const b = e.target.closest("button"); if (b) { tapped = b; tappedAt = Date.now(); } }, true);
-function working() {
-  const b = Date.now() - tappedAt < 800 ? tapped : null;
-  b?.classList.add("busy"); saving++;
-  document.documentElement.classList.add("saving");
-  return () => { b?.classList.remove("busy"); if (!--saving) document.documentElement.classList.remove("saving"); };
+let tapped = null, saving = 0;
+document.addEventListener("click", e => { const b = e.target.closest("button"); if (b) { tapped = b; setTimeout(() => { tapped = null; }, 0); } }, true);
+function working(change) {  // only requests started by this tap count; background refreshes stay silent
+  const b = tapped; tapped = null;
+  if (!b && !change) return () => {};
+  b?.classList.add("busy"); if (change) { saving++; document.documentElement.classList.add("saving"); }
+  return () => { b?.classList.remove("busy"); if (change && !--saving) document.documentElement.classList.remove("saving"); };
 }
 
 // page change: the content slides towards the tab you chose and the tab marker travels with it
