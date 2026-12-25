@@ -182,6 +182,7 @@ class Appointment(Base):
     prepone_req_at = Column(DateTime)  # when the customer last asked to come earlier
     priority = Column(Boolean, default=False)  # the shop could not serve this booking: first in line at the next opening
     reminded = Column(String(20))  # which time the "your turn is near" message was already sent for
+    nudged = Column(Boolean, default=False)  # the barber was asked whether this service is finished
     missed_on = Column(String(10))  # the day a booking got first priority because it could not be served
     waiting_on = Column(Integer)  # the over-running service this customer has been asked to wait for
     walkin_at = Column(DateTime)  # set when the barber put a walk-in straight into a time
@@ -258,7 +259,7 @@ class PayClaim(Base):  # "I have paid" reported by a customer; becomes a Payment
 ADDED = {  # columns introduced after the first version, so existing databases keep working
     "appointments": {"items": "TEXT", "total": "INTEGER DEFAULT 0", "duration_min": "INTEGER DEFAULT 0", "cancel_reason": "VARCHAR(200)",
                      "started_at": "TIMESTAMP", "taken_min": "INTEGER", "delay_notified": "INTEGER DEFAULT 0", "prepone_req_at": "TIMESTAMP",
-                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)", "waiting_on": "INTEGER", "missed_on": "VARCHAR(10)", "walkin_at": "TIMESTAMP"},
+                     "priority": "BOOLEAN DEFAULT FALSE", "pay_pending": "BOOLEAN DEFAULT FALSE", "reminded": "VARCHAR(20)", "waiting_on": "INTEGER", "missed_on": "VARCHAR(10)", "nudged": "BOOLEAN DEFAULT FALSE", "walkin_at": "TIMESTAMP"},
     "payments": {"note": "VARCHAR(100)"},
     "services": {"name_en": "VARCHAR(40)"},
     "notifications": {"title_en": "VARCHAR(80)", "body_en": "VARCHAR(400)"},
@@ -1652,6 +1653,20 @@ def overrunning(a):
     return bool(a and elapsed_sec(a) >= (a.duration_min or SLOT_MIN) * 60)
 
 
+NUDGE_AFTER = 10  # minutes past the estimate
+
+
+def nudge_barber(db, bar):
+    run = running_now(db, bar.id)
+    if not bar.shop_open or not run or run.nudged or elapsed_sec(run) < ((run.duration_min or SLOT_MIN) + NUDGE_AFTER) * 60:
+        return
+    run.nudged = True
+    c = db.get(User, run.customer_id)
+    notify(db, bar.id, lambda: (L("सेवा पूर्ण झाली का?", "Is the service finished?"),
+        L(f"{c.name} यांची सेवा अंदाजापेक्षा जास्त वेळ सुरू आहे. पूर्ण झाली असल्यास 'पूर्ण' दाबा, म्हणजे पुढच्या ग्राहकाला कळेल.",
+          f"{c.name}'s service is running past its estimate. If it is finished, tap Done so the next customer is told.")), "reminder")
+
+
 def ask_to_wait(db, bar):  # the service in the chair is taking longer than planned
     run = running_now(db, bar.id)
     if not bar.shop_open or not overrunning(run):
@@ -1773,6 +1788,7 @@ def sweep(force=False):
                     else:
                         expire_overdue(db, bar, n)
                         ask_to_wait(db, bar)
+                        nudge_barber(db, bar)
                         remind(db, bar, n)
                 expire_stale(db, bar)
                 late = []
@@ -1935,10 +1951,22 @@ def shop_offdays(b: OffIn, u=Depends(need("barber")), db=Depends(get_db)):
     return dict(person(u), affected=len(hit))
 
 
+def pushed_back(db, bar, planned):
+    db.info.pop("memo", None)
+    after = today_queue_plan(db, bar)[0]
+    for x in booked_rows(db, bar.id):
+        late = after[x.id][0] - planned[x.id][0] if x.id in planned and x.id in after else 0
+        if late >= 5:
+            notify(db, x.customer_id, lambda: (L("तुमचा नंबर थोडा उशिरा येईल", "Your turn will be a little later"),
+                L(f"{bar.name} यांच्याकडे एका आलेल्या ग्राहकाला आधीची वेळ दिली आहे. तुमचा नंबर सुमारे {late} मिनिटे उशिरा येईल. गैरसोयीबद्दल क्षमस्व.",
+                  f"{bar.name} gave a walk-in customer a time ahead of you. Your turn may be about {late} min later. Sorry for the inconvenience.")), "delay")
+
+
 @app.post("/api/barber/walkin")  # a customer standing in the shop, with or without a phone or an account
 def walk_in(b: WalkIn, u=Depends(need("barber")), db=Depends(get_db)):
     if not u.shop_open:
         raise HTTPException(400, L("आधी दुकान उघडा", "Open the shop first"))
+    planned = today_queue_plan(db, u)[0] if b.time else {}  # when each queue customer expected their turn
     mobile = re.sub(r"\s", "", b.mobile or "")
     if mobile and not re.fullmatch(r"[6-9]\d{9}", mobile):
         raise HTTPException(400, L("१० अंकी वैध भारतीय मोबाईल नंबर टाका", "Enter a valid 10-digit Indian mobile number"))
@@ -1975,6 +2003,8 @@ def walk_in(b: WalkIn, u=Depends(need("barber")), db=Depends(get_db)):
         try:
             db.flush()
             hold(db, a, today.isoformat(), times)
+            db.flush()
+            pushed_back(db, u, planned)
             db.commit()
         except IntegrityError:
             db.rollback()

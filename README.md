@@ -102,3 +102,5 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - Changing lunch or shop hours asks each affected customer to tap **Change time**. Their booking is kept.
 - A queue customer who could not be served keeps first place for the next day the shop opens. If that day passes too, or the shop stays shut for 7 days, the entry expires and the customer is told.
 - Deleting a barber first tells booked customers. It is refused while any customer owes that barber money; use **Deactivate** instead.
+- If a service runs 10 minutes past its estimate, the barber is asked whether it is finished.
+- If a walk-in put into a time pushes back people already in the queue, they are told by about how much.
