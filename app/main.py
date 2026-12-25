@@ -108,6 +108,7 @@ class User(Base):
     invite_code = Column(String(12), unique=True)
     is_active = Column(Boolean, default=True, nullable=False)
     is_available = Column(Boolean, default=False, nullable=False)
+    approved = Column(Boolean, default=True)  # customer: a barber has confirmed this account may book (False only right after self sign-up)
     created_by = Column(Integer, ForeignKey("users.id"))
     created_at = Column(DateTime, default=now)
     token_version = Column(Integer, default=0)  # bumped on password set/reset and deactivation: older JWTs stop working
@@ -266,7 +267,7 @@ ADDED = {  # columns introduced after the first version, so existing databases k
     "users": {"token_version": "INTEGER DEFAULT 0", "lunch_start": "VARCHAR(5)", "lunch_end": "VARCHAR(5)",
               "join_code": "VARCHAR(16)", "open_time": "VARCHAR(5)", "close_time": "VARCHAR(5)", "shop_open": "BOOLEAN DEFAULT FALSE",
               "opened_on": "VARCHAR(10)", "opened_at": "VARCHAR(5)", "closed_on": "VARCHAR(10)", "last_open": "TIMESTAMP", "works_on": "VARCHAR(10)",
-              "weekly_off": "VARCHAR(20)", "holidays": "TEXT"},
+              "weekly_off": "VARCHAR(20)", "holidays": "TEXT", "approved": "BOOLEAN DEFAULT TRUE"},
 }
 
 
@@ -516,6 +517,7 @@ class RegCustomer(BaseModel):
     name: Name
     mobile: Mobile
     password: Pw
+    code: Optional[str] = Field(None, max_length=12)  # activation code, for a number the barber already added as a walk-in
 
 
 class CustomerEdit(BaseModel):
@@ -588,6 +590,11 @@ class RescheduleIn(BaseModel):
 class CompleteIn(BaseModel):
     paid: int = Field(ge=0, le=1000000)
     method: Literal["cash", "upi"] = "cash"
+
+
+class BillFix(BaseModel):
+    total: int = Field(ge=0, le=1000000)
+    paid: int = Field(ge=0, le=1000000)
 
 
 class UdhariIn(BaseModel):
@@ -674,7 +681,7 @@ def shop_info(bar):
 def person(u):
     extra = shop_info(u) if u.role == "barber" else {}
     return dict(**extra, id=u.id, role=u.role, name=u.name, username=None if u.role == "customer" else u.username, mobile=u.mobile, is_active=u.is_active,
-                is_available=u.is_available, lunch_start=u.lunch_start, lunch_end=u.lunch_end, registered=bool(u.password_hash),
+                is_available=u.is_available, lunch_start=u.lunch_start, lunch_end=u.lunch_end, registered=bool(u.password_hash), approved=u.approved is not False,
                 code=None if u.password_hash else u.invite_code)
 
 
@@ -821,8 +828,13 @@ def register_customer(b: RegCustomer, response: Response, db=Depends(get_db)):
     u = db.query(User).filter_by(mobile=b.mobile).first()
     if u and (u.password_hash or u.role != "customer" or not u.is_active):
         raise taken
+    if u and not (u.invite_code and secrets.compare_digest(u.invite_code.encode(), (b.code or "").strip().upper().encode())):
+        # the barber already has visits and dues under this number: knowing the number must not be enough to see them
+        raise HTTPException(400, L("हा नंबर दुकानात आधीच नोंदवलेला आहे. न्हाव्याकडून 'सक्रियता कोड' घेऊन येथे टाका",
+                                   "The shop already has this number. Get an activation code from your barber and enter it here"))
+    fresh = not u
     if not u:  # "username" is only an internal key for customers; they never see or type it
-        u = User(role="customer", name=b.name, username="m" + b.mobile, mobile=b.mobile, created_by=bar.id)
+        u = User(role="customer", name=b.name, username="m" + b.mobile, mobile=b.mobile, created_by=bar.id, approved=False)
         db.add(u)
     u.name, u.password_hash, u.invite_code = b.name, hash_pw(b.password), None
     u.token_version = (u.token_version or 0) + 1
@@ -830,8 +842,8 @@ def register_customer(b: RegCustomer, response: Response, db=Depends(get_db)):
         db.flush()
         link(db, bar.id, u.id)
         notify(db, bar.id, lambda: (L("नवीन ग्राहक", "New customer"),
-            L(f"{u.name} ({u.mobile}) यांनी तुमच्या QR वरून नोंदणी केली.",
-              f"{u.name} ({u.mobile}) registered using your QR.")))
+            L(f"{u.name} ({u.mobile}) यांनी तुमच्या QR वरून नोंदणी केली." + (" त्यांना मंजुरी द्या." if fresh else ""),
+              f"{u.name} ({u.mobile}) registered using your QR." + (" Please approve them." if fresh else ""))))
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -1238,6 +1250,80 @@ def edit_customer(cid: int, b: CustomerEdit, u=Depends(need("barber")), db=Depen
         set_active(db, c, b.is_active)
     db.commit()
     return person(c)
+
+
+@app.post("/api/barber/customers/{cid}/approve")
+def approve_customer(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    c = my_customer(db, u, cid)
+    if c.approved is False:
+        c.approved = True
+        notify(db, c.id, lambda: (L("खाते मंजूर झाले ✓", "Account approved ✓"),
+            L(f"{u.name} यांनी तुमचे खाते मंजूर केले. आता बुकिंग करू शकता.", f"{u.name} approved your account. You can book now.")))
+        db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/barber/customers/{cid}/reject")  # a sign-up the barber does not recognise
+def reject_customer(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    c = my_customer(db, u, cid)
+    if c.approved is not False or db.query(Appointment.id).filter_by(customer_id=cid).first() or db.query(Payment.id).filter_by(customer_id=cid).first():
+        raise HTTPException(400, L("हे खाते आता नाकारता येणार नाही. गरज असल्यास निष्क्रिय करा", "This account can no longer be rejected. Deactivate it if needed"))
+    delete_user(db, c)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/barber/customers/{cid}/code")  # lets a walk-in customer claim their own account
+def activation_code(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    c = my_customer(db, u, cid)
+    if c.password_hash or not c.mobile:
+        raise HTTPException(400, L("कोडसाठी मोबाईल नंबर असलेले, अजून नोंदणी न केलेले खाते हवे", "A code needs an account with a mobile number that has not registered yet"))
+    c.invite_code = c.invite_code or new_code(db)
+    db.commit()
+    return {"code": c.invite_code, "name": c.name}
+
+
+@app.post("/api/barber/appointments/{aid}/correct-bill")  # a wrong amount typed when the visit was completed
+def correct_bill(aid: int, b: BillFix, u=Depends(need("barber")), db=Depends(get_db)):
+    a = db.get(Appointment, aid)
+    if not a or a.barber_id != u.id or a.status != "completed" or a.pay_pending:
+        raise HTTPException(404, L("भेट सापडली नाही", "Booking not found"))
+    if b.paid > b.total:
+        raise HTTPException(400, L("भरलेली रक्कम बिलापेक्षा जास्त असू शकत नाही", "Amount paid cannot be more than the bill"))
+    old_total, old_paid = a.total or 0, paid_of(db, a)
+    bal = balance(db, u.id, a.customer_id)
+    new_bal = bal + (b.total - b.paid) - (old_total - old_paid)
+    if new_bal < 0 and new_bal < bal:
+        raise HTTPException(400, L("या बिलाची उधारी आधीच जमा झाली आहे. आधी ती जमा नोंद हटवा", "Credit from this bill has already been collected. Remove that payment entry first"))
+    old = db.query(Payment).filter_by(appointment_id=a.id).order_by(Payment.id).all()
+    method, when = (old[0].method, old[0].created_at) if old else ("cash", a.completed_at)  # keep it in the same day's cash
+    for p in old:
+        db.delete(p)
+    a.total = b.total
+    if b.paid:
+        db.add(Payment(barber_id=u.id, customer_id=a.customer_id, appointment_id=a.id, amount=b.paid, method=method, created_at=when))
+    notify(db, a.customer_id, lambda: (L("बिल दुरुस्त केले", "Bill corrected"),
+        L(f"{u.name} यांनी तुमचे बिल दुरुस्त केले: आधी ₹{old_total}, भरले ₹{old_paid}. आता ₹{b.total}, भरले ₹{b.paid}. एकूण बाकी ₹{new_bal}.",
+          f"{u.name} corrected your bill: was ₹{old_total}, paid ₹{old_paid}. Now ₹{b.total}, paid ₹{b.paid}. Total due ₹{new_bal}.")), "payment")
+    db.commit()
+    return {"balance": new_bal}
+
+
+@app.delete("/api/barber/payments/{pid}")  # a wrongly typed credit or collection entry
+def remove_entry(pid: int, u=Depends(need("barber")), db=Depends(get_db)):
+    p = db.get(Payment, pid)
+    if not p or p.barber_id != u.id or p.appointment_id is not None:
+        raise HTTPException(404, L("नोंद सापडली नाही", "Entry not found"))
+    cid, amount, bal = p.customer_id, p.amount, balance(db, u.id, p.customer_id)
+    new_bal = bal + amount
+    if new_bal < 0 and new_bal < bal:
+        raise HTTPException(400, L("ही उधारी आधीच जमा झाली आहे. आधी ती जमा नोंद हटवा", "This credit has already been collected. Remove that payment entry first"))
+    db.delete(p)
+    notify(db, cid, lambda: (L("नोंद हटवली", "Entry removed"),
+        L(f"{u.name} यांनी ₹{abs(amount)} ची चुकीची {'उधार' if amount < 0 else 'जमा'} नोंद हटवली. एकूण बाकी ₹{new_bal}.",
+          f"{u.name} removed a wrong {'credit' if amount < 0 else 'payment'} entry of ₹{abs(amount)}. Total due ₹{new_bal}.")), "payment")
+    db.commit()
+    return {"balance": new_bal}
 
 
 @app.delete("/api/barber/customers/{cid}")
@@ -2054,6 +2140,8 @@ def book(b: BookIn, u=Depends(need("customer")), db=Depends(get_db)):
     bar = db.get(User, b.barber_id)
     if not bar or bar.role != "barber" or not bar.is_active or not bar.password_hash or not db.get(Link, (bar.id, u.id)):
         raise HTTPException(404, L("न्हावी सापडले नाहीत", "Barber not found"))
+    if u.approved is False:
+        raise HTTPException(403, L("तुमच्या खात्याला न्हाव्याची मंजुरी बाकी आहे. मंजुरी मिळताच बुकिंग करता येईल", "Your barber has not approved your account yet. You can book as soon as they do"))
     blocked = today_blocked(db, bar)
     if b.kind == "queue":
         if blocked or not bar.shop_open:
@@ -2129,7 +2217,8 @@ def barber_list(u=Depends(need("barber")), db=Depends(get_db)):
     etas, busy = barber_etas(db, u), bool(run_)
     claims = [claim_out(db, c, customer=True) for c in db.query(PayClaim).filter_by(barber_id=u.id, status="pending").order_by(PayClaim.id)]
     unbilled = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.status == "completed", Appointment.pay_pending == True).order_by(Appointment.id)  # noqa: E712
-    return dict(freed=freed_today(db, u), shop=shop_info(u), available=bool(u.is_available), full=day_full(db, u), unbilled=[appt_out(db, a, customer=True) for a in unbilled], claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
+    waiting = db.query(User).filter(User.role == "customer", User.approved == False, User.id.in_(db.query(Link.customer_id).filter(Link.barber_id == u.id))).order_by(User.id).all()  # noqa: E712
+    return dict(pending=[dict(id=c.id, name=c.name, mobile=c.mobile) for c in waiting], freed=freed_today(db, u), shop=shop_info(u), available=bool(u.is_available), full=day_full(db, u), unbilled=[appt_out(db, a, customer=True) for a in unbilled], claims=claims, running=[appt_out(db, a, customer=True) for a in run_], queue=[appt_out(db, a, customer=True) for a in q], slots=[slot_item(db, u, a, etas, busy) for a in s],
                 summary=dict(done=len(done), billed=sum(a.total or 0 for a in done), collected=int(collected or 0), outstanding=outstanding(db, u.id)))
 
 
@@ -2158,7 +2247,7 @@ def customer_history(cid: int, u=Depends(need("barber")), db=Depends(get_db)):
     rows = db.query(Appointment).filter(Appointment.barber_id == u.id, Appointment.customer_id == cid, Appointment.status.in_(FINISHED)).order_by(Appointment.completed_at.desc()).limit(100).all()
     pays = db.query(Payment).filter_by(barber_id=u.id, customer_id=cid).order_by(Payment.id.desc()).limit(100).all()
     return dict(name=c.name, balance=balance(db, u.id, cid), rows=[appt_out(db, a) for a in rows],
-                payments=[dict(amount=abs(p.amount), method=p.method, when=fmt_dt(p.created_at), kind="debit" if p.amount < 0 else "paid", note=tx(p.note), settlement=p.appointment_id is None and p.amount > 0) for p in pays])
+                payments=[dict(id=p.id, manual=p.appointment_id is None, amount=abs(p.amount), method=p.method, when=fmt_dt(p.created_at), kind="debit" if p.amount < 0 else "paid", note=tx(p.note), settlement=p.appointment_id is None and p.amount > 0) for p in pays])
 
 
 @app.post("/api/barber/customers/{cid}/payment")

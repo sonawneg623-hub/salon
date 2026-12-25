@@ -104,3 +104,13 @@ Every URL can be refreshed or bookmarked; logged-out visitors are sent to `/logi
 - Deleting a barber first tells booked customers. It is refused while any customer owes that barber money; use **Deactivate** instead.
 - If a service runs 10 minutes past its estimate, the barber is asked whether it is finished.
 - If a walk-in put into a time pushes back people already in the queue, they are told by about how much.
+
+## Automated tests
+
+```
+pip install -r requirements-dev.txt
+python -m playwright install chromium   # once, for the browser test
+pytest
+```
+
+The tests use a temporary database and a controlled clock, so your data is never touched. To run them on PostgreSQL, set `TEST_DATABASE_URL` to an empty database whose name contains `test` (its tables are wiped). `.github/workflows/tests.yml` runs everything on GitHub at every push.
